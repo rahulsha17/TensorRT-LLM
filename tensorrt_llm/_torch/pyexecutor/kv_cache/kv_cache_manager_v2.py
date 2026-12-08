@@ -2512,6 +2512,11 @@ class KVCacheManagerV2(BaseResourceManager):
     # Host history pages admitted requests hold through their last token; None
     # unless offload runs with no host or disk level below the hot one.
     _host_history_reservations: Optional[HostHistoryReservations] = None
+    # Versioned execution (RETIRE): requests whose KvCache stays open after
+    # free_resources, and the caches kept that way until release_retained.
+    # Created by the first retain_on_release.
+    _retain_on_release: Optional[set[int]] = None
+    _retained_caches: Optional[Dict[int, "_KVCache"]] = None
     # Whether the configured tiers have a level below the GPU, and whether all of them are remote levels, which retire
     # at run time when a transfer or their donor fails (see can_evict).
     _can_evict: bool = False
@@ -10304,6 +10309,114 @@ class KVCacheManagerV2(BaseResourceManager):
                 self.impl.clear_stats_excluded(request_id)
         return True
 
+    def retained_release_unsupported_reason(self) -> Optional[str]:
+        """Why this manager cannot keep a released request's cache open, or None.
+
+        Retention keeps a request's committed pages locked after the request
+        is freed so a successor can match them. It assumes the single-tier
+        bookkeeping of an aggregated, single-domain manager with block reuse.
+        """
+        if self.is_draft:
+            return "a draft KV cache manager"
+        if not self.enable_block_reuse:
+            return "block reuse is disabled"
+        if self.is_disagg:
+            return "disaggregated serving"
+        if self.kv_connector_manager is not None:
+            return "a KV cache connector"
+        if self._sharing is not None:
+            return "a KV cache lender"
+        if self.num_locality_domains > 1:
+            return "multiple locality domains"
+        if self._host_history_reservations is not None:
+            return "host history reservations"
+        return None
+
+    def retain_on_release(self, request_id: int) -> None:
+        """Keep this request's KvCache open when ``free_resources`` releases it.
+
+        Every other part of the release runs as usual: the index slot and the
+        per-request state are freed, and the request id may be reused. Only the
+        cache's close is deferred until ``release_retained``. The committed
+        pages stay locked, so neither eviction nor a reset can drop them, and a
+        request with a matching prefix shares them through the reuse tree. An
+        uncommitted tail stays allocated but is never offered for reuse.
+        """
+        if self._retain_on_release is None:
+            self._retain_on_release = set()
+            self._retained_caches = {}
+        self._retain_on_release.add(request_id)
+
+    def cancel_retain_on_release(self, request_id: int) -> None:
+        """Withdraw ``retain_on_release`` for a request not yet released."""
+        if self._retain_on_release is not None:
+            self._retain_on_release.discard(request_id)
+
+    def _retain_kv_cache(self, request_id: int) -> bool:
+        """`_remove_kv_cache` except for the close, which `release_retained` runs.
+
+        Returns False when the request holds no cache, in which case nothing is
+        retained and the caller releases as usual.
+        """
+        self._retain_on_release.discard(request_id)
+        kv_cache = self.kv_cache_map.get(request_id)
+        if kv_cache is None:
+            return False
+        assert self._retained_caches is not None
+        if request_id not in self._early_freed_index_requests:
+            self.release_index_slot(request_id)
+        self._early_freed_index_requests.discard(request_id)
+        self.kv_cache_map.pop(request_id, None)
+        kv_cache.discard_pending_stats()
+        self._mixed_precision_low_prefix_len.pop(request_id, None)
+        self._retained_caches[request_id] = kv_cache
+        return True
+
+    def retained_committed_tokens(self, request_id: int) -> Optional[list[TokenIdExt]]:
+        """The committed tokens of a retained cache, or None if none is retained."""
+        if not self._retained_caches:
+            return None
+        kv_cache = self._retained_caches.get(request_id)
+        return None if kv_cache is None else kv_cache.committed_tokens
+
+    @property
+    def num_retained_caches(self) -> int:
+        return len(self._retained_caches) if self._retained_caches else 0
+
+    def release_retained(self, request_id: int) -> bool:
+        """Close a cache kept by ``retain_on_release``. Returns False if none was kept.
+
+        The close records the page release on the cache stream, so a later owner
+        of an uncommitted page still waits for every write already enqueued.
+        """
+        if self._retain_on_release is None:
+            return False
+        self._retain_on_release.discard(request_id)
+        kv_cache = self._retained_caches.pop(request_id, None)
+        if kv_cache is None:
+            return False
+        try:
+            kv_cache.close()
+        finally:
+            self.impl.clear_stats_excluded(request_id)
+        return True
+
+    def release_all_retained(self) -> int:
+        """Close every retained cache. Returns how many were closed.
+
+        A close that raises leaves the later ones retained; its own cache is
+        forgotten all the same.
+        """
+        if self._retain_on_release is None:
+            return 0
+        released = 0
+        self._retain_on_release.clear()
+        while self._retained_caches:
+            request_id = next(iter(self._retained_caches))
+            self.release_retained(request_id)
+            released += 1
+        return released
+
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False):
         # A request awaiting preemption can still be cancelled or fail while
         # its saves drain, and a dead entry here would block every later
@@ -10358,6 +10471,13 @@ class KVCacheManagerV2(BaseResourceManager):
             and self._host_history_reservations is None
             and request.py_request_id not in _RESERVED_REQUEST_IDS
             and self._defer_remove_kv_cache(request.py_request_id)
+        ):
+            return
+        if (
+            self._retain_on_release
+            and request.py_request_id in self._retain_on_release
+            and not request.is_dummy
+            and self._retain_kv_cache(request.py_request_id)
         ):
             return
         if self._host_history_reservations is not None:
@@ -10756,8 +10876,9 @@ class KVCacheManagerV2(BaseResourceManager):
             self.event_manager.shutdown()
 
     def _shutdown_caches(self) -> None:
-        # impl.shutdown() raises while any cache is open, deferred ones included.
+        # impl.shutdown() raises while any cache is open, deferred and retained ones included.
         self.enable_deferred_close(False)
+        self.release_all_retained()
         # Before the caches close: a lender waiting on a lease has to be told to stop while
         # the caches it lent against are still alive.
         if self._sharing is not None:
@@ -11960,8 +12081,10 @@ class KVCacheManagerV2(BaseResourceManager):
         *,
         on_cleared: Optional[Callable[[], None]] = None,
     ):
-        # A deferred close commits its pages for reuse, which must not outlive the clear.
+        # A deferred close commits its pages for reuse, which must not outlive the clear,
+        # and a retained cache would keep pages computed before it locked.
         self.flush_deferred_closes()
+        self.release_all_retained()
         try:
             self.impl.clear_reusable_blocks()
             self._clear_reuse_metadata(on_cleared)

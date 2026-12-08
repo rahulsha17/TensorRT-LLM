@@ -636,6 +636,7 @@ class BaseWorker(GenerationExecutor):
                     if processors else None,
                     scheduling_params=request.scheduling_params,
                     conversation_params=request.conversation_params,
+                    retire_params=request.retire_params,
                     kv_hints=request.kv_hints,
                     checkpoint_validation_token=request.
                     _checkpoint_validation_token,

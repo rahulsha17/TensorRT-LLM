@@ -64,6 +64,7 @@ from tensorrt_llm.llmapi.utils import \
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import CpType
 from tensorrt_llm.metrics.perf import PerfMetricsCollector
+from tensorrt_llm.retire_params import RETIRE_ENV_VAR, retire_enabled
 from tensorrt_llm.runtime.kv_cache_manager_v2 import OutOfPagesError
 from tensorrt_llm.tools.profiler.host_profile_tools.host_profiler import \
     host_profiler_context
@@ -165,6 +166,7 @@ from .resource_manager import (KVCacheManager, NoFreeSlotsError,
                                ResourceManager, ResourceManagerType,
                                is_context_only_kv_cache, request_context)
 from .response_utils import prepare_response, publish_execution_metadata
+from .retire import RetireCoordinator, hold_timeout_from_env
 from .runtime_hooks import ExecutorEvents, RuntimeHooks, runtime_hooks_of
 from .sampler import (AsyncWorkerMixin, Sampler, SamplerEvent, SampleState,
                       SampleStateTensors)
@@ -1543,6 +1545,8 @@ class PyExecutor:
         if hasattr(self.scheduler, "set_retiring_gen_receives_probe"):
             self.scheduler.set_retiring_gen_receives_probe(
                 self._has_scheduler_transfer_holds)
+        self._retire: Optional[RetireCoordinator] = (
+            self._create_retire_coordinator())
 
         # Router is built after async_transfer_manager so KVCacheAwareADPRouter
         # can receive the transfer-manager reference at construction time.
@@ -3802,7 +3806,8 @@ class PyExecutor:
             len(self.waiting_queue) == 0 and not self._has_pending_connector_transfers() and \
             not self._has_pending_native_sends() and \
             not self.disagg.has_retiring_gen_receives and \
-            not self._has_pending_context_retirement()
+            not self._has_pending_context_retirement() and \
+            not self._has_pending_retire_transitions()
 
     def _has_pending_context_retirement(self) -> bool:
         """Keep qualified source retirement live after the logical result leaves.
@@ -4938,6 +4943,11 @@ class PyExecutor:
 
         if self._executor_events is not None and self._event_loop_completed:
             self._executor_events.at_shutdown()
+
+        retire = getattr(self, "_retire", None)
+        if retire is not None:
+            # Retained caches must close before the KV cache manager shuts down.
+            retire.release_all()
 
     def _pp_rank_schedules(self) -> bool:
         """Whether this rank computes the schedule that the other PP ranks receive.
@@ -9965,6 +9975,12 @@ class PyExecutor:
 
     def _validate_request(self, request: LlmRequest) -> None:
         request.raise_if_validation_failed()
+        retire = getattr(self, "_retire", None)
+        if retire is not None:
+            retire.validate(request)
+        elif getattr(request, "py_retire_params", None) is not None:
+            raise ValueError(
+                f"retire_params requires {RETIRE_ENV_VAR}=1 on the executor")
 
         if getattr(self.model_engine, "_dspark_context_worker", False) is True:
             # Overlap can schedule another step before the context KV is sent.
@@ -10457,6 +10473,8 @@ class PyExecutor:
         new_requests = self._handle_special_queue_items(new_requests)
 
         waiting_queue.add_requests(new_requests)
+        if getattr(self, "_retire", None) is not None:
+            self._retire_advance(new_requests)
         if (idle and not new_requests and not self.control_requests
                 and self.enable_iter_perf_stats):
             pending_stats_work = (self._stats_has_pending_work
@@ -10972,13 +10990,20 @@ class PyExecutor:
                                                 kv_balance=kv_balance)
         mm_admission = getattr(self, "_mm_encoder_item_scheduling_enabled",
                                False)
+        retire = getattr(self, "_retire", None)
+        retire_fencing = retire is not None and retire.has_fencing
         new_requests = get_from_waiting_queue(
             waiting_queue,
             max_new_requests,
             enable_attention_dp=False,
             max_num_active_requests=self.max_num_active_requests,
-            mark_admitted=not mm_admission)
+            mark_admitted=not (mm_admission or retire_fencing))
+        if retire_fencing:
+            new_requests = self._requeue_fencing_successors(
+                waiting_queue, new_requests)
         if not mm_admission:
+            if retire_fencing:
+                waiting_queue.mark_admitted(new_requests)
             return new_requests, {}
         # Deferred requests go back with their arrival order, so only the rest are admitted.
         admitted = (self._apply_mm_encoder_admission(
@@ -11168,6 +11193,8 @@ class PyExecutor:
                                          total_num_live_requests,
                                          new_requests_hint=new_requests_hint)
         self._cancel_queued_requests(waiting_queue)
+        if getattr(self, "_retire", None) is not None:
+            self._retire_poll(waiting_queue)
 
         # 2b. GEN slot preemption: resume paused requests, then pause running
         # ones for at-risk waiting requests.
@@ -11430,6 +11457,10 @@ class PyExecutor:
         ]
 
         self.active_requests.extend(validated_requests)
+        retire = getattr(self, "_retire", None)
+        if retire is not None:
+            for request in validated_requests:
+                retire.on_activated(request)
         if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
             with disagg_diagnostics.suppress_diagnostic_errors():
                 for request in validated_requests:
@@ -12019,13 +12050,94 @@ class PyExecutor:
             self._handle_multimodal_encoder_request_error(
                 scheduled_requests, error_msg, failed_request_ids)
 
+    def _create_retire_coordinator(self) -> Optional[RetireCoordinator]:
+        """Build the versioned-execution coordinator when it is requested.
+
+        Raises:
+            ValueError: If versioned execution is requested for a configuration
+                it does not support.
+        """
+        if not retire_enabled():
+            return None
+        reason = self._retire_unsupported_reason()
+        if reason is not None:
+            raise ValueError(
+                f"{RETIRE_ENV_VAR}=1 is not supported with {reason}; it "
+                f"requires aggregated serving on one GPU with KV cache manager "
+                f"V2 and block reuse.")
+        logger.info("Versioned execution (RETIRE) is enabled.")
+        return RetireCoordinator(self.kv_cache_manager,
+                                 hold_timeout_s=hold_timeout_from_env())
+
+    def _retire_unsupported_reason(self) -> Optional[str]:
+        if not self._is_kv_manager_v2:
+            return "KV cache manager V1"
+        if self.dist.world_size != 1:
+            return "more than one rank"
+        if self.kv_cache_transceiver is not None:
+            return "disaggregated serving"
+        if self.enable_attention_dp:
+            return "attention data parallelism"
+        if (self.drafter is not None or self.draft_model_engine is not None
+                or getattr(self.model_engine, "spec_config", None) is not None):
+            return "speculative decoding"
+        return self.kv_cache_manager.retained_release_unsupported_reason()
+
+    def _retire_advance(self, new_items: List[RequestQueueItem]) -> None:
+        """Start the revisions newly queued versions request (ADVANCE)."""
+        versioned = []
+        for item in new_items:
+            if not item.is_normal_request or item.request is None:
+                continue
+            params = ExecutorRequest.adapt(item.request).inputs.retire_params
+            if params is not None:
+                versioned.append((item.id, params))
+        if not versioned:
+            return
+        for request_id in self._retire.observe_queued(versioned):
+            if request_id not in self.canceled_req_ids:
+                self.canceled_req_ids.append(request_id)
+
+    def _retire_poll(self, waiting_queue: WaitingQueue) -> None:
+        """Advance revisions: fence, hand off and reclaim retained prefixes."""
+        if not self._retire.needs_poll:
+            return
+        live_ids = {item.id for item in waiting_queue}
+        live_ids.update(request.py_request_id
+                        for request in self.active_requests)
+        live_ids.update(request.py_request_id
+                        for request in self._pending_response_terminations)
+        unsynchronized_ids = set()
+        if self.previous_batch is not None:
+            unsynchronized_ids.update(
+                request.py_request_id for request in
+                self.previous_batch.scheduled_requests.all_requests())
+        self._retire.poll(live_ids=live_ids,
+                          unsynchronized_ids=unsynchronized_ids)
+
+    def _requeue_fencing_successors(
+            self, waiting_queue: WaitingQueue,
+            items: List[RequestQueueItem]) -> List[RequestQueueItem]:
+        """Put back successors whose predecessors are still draining (FENCE)."""
+        fencing = [item for item in items if self._retire.is_fencing(item.id)]
+        if not fencing:
+            return items
+        waiting_queue.prepend_requests(fencing)
+        return [item for item in items if not self._retire.is_fencing(item.id)]
+
+    def _has_pending_retire_transitions(self) -> bool:
+        retire = getattr(self, "_retire", None)
+        return retire is not None and retire.has_pending
+
     def _has_scheduler_transfer_holds(self) -> bool:
         """Include transfer-owned KV even if the request is no longer schedulable."""
         transceiver = getattr(self, "kv_cache_transceiver", None)
+        retire = getattr(self, "_retire", None)
         return (bool(self._held_transfer_failures())
                 or self.disagg.has_local_retiring_gen_receives
                 or (transceiver is not None
-                    and transceiver.has_cancelling_gen_pages() is True))
+                    and transceiver.has_cancelling_gen_pages() is True)
+                or (retire is not None and retire.has_holds))
 
     def _reset_scheduler_failure_state(self) -> None:
         self._pending_scheduler_failures: set[int] = set()
@@ -15280,6 +15392,9 @@ class PyExecutor:
         scheduled_requests.added_inflight_req_ids = []
 
     def reset_prefix_cache(self):
+        retire = getattr(self, "_retire", None)
+        if retire is not None:
+            retire.release_all()
         # Invalidate routes after the native V2 clear returns, even when a
         # later reset step fails. A precondition rejection keeps them intact.
         route_capture = getattr(getattr(self, "model_engine", None),

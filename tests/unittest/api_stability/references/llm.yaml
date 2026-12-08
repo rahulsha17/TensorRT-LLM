@@ -495,6 +495,10 @@ methods:
         annotation: float
         default: 0.5
         status: prototype
+      retire_params:
+        annotation: Optional[tensorrt_llm.retire_params.RetireParams]
+        default: null
+        status: prototype
     return_annotation: tensorrt_llm.llmapi.llm.RequestOutput
   encode:
     parameters:

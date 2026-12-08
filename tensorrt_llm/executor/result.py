@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from .executor import GenerationExecutor
     from .postproc_worker import PostprocWorker
     from .request import GenerationRequest, PostprocParams
+    from .retire import ExecutionGate
 
 __all__ = [
     "CompletionOutput",
@@ -219,6 +220,8 @@ class GenerationResultBase:
         # every subsequent call instead of looking successful.
         self._terminal_error: Optional[BaseException] = None
         self._aborted = False
+        # Output authority under versioned execution (RETIRE); None otherwise.
+        self._retire_gate: Optional["ExecutionGate"] = None
         # Per-output string stop reasons matched during detokenization.
         self._str_stopped_outputs: Dict[int, str] = {}
         self.metrics_dict = {}
@@ -1349,7 +1352,21 @@ class GenerationResult(GenerationResultBase):
             self._terminal_error = response
             self._done = True
             raise response
-        self._handle_response(response)
+        self._handle_authorized_response(response)
+
+    def _handle_authorized_response(self, response) -> None:
+        """Handle a response unless a newer RETIRE epoch superseded this result."""
+        gate = self._retire_gate
+        if gate is None:
+            self._handle_response(response)
+            return
+        with gate.lock:
+            if gate.superseded is None:
+                self._handle_response(response)
+                return
+            self._terminal_error = gate.superseded
+            self._done = True
+        raise self._terminal_error
 
     async def _aresult_step(self):
         assert self.aqueue is not None, "The asyncio event loop was not present during initialization, so async operations are not available."
@@ -1359,7 +1376,7 @@ class GenerationResult(GenerationResultBase):
             self._terminal_error = response
             self._done = True
             raise response
-        self._handle_response(response)
+        self._handle_authorized_response(response)
 
     def result(self, timeout: Optional[float] = None) -> "GenerationResult":
         """Wait for the completion of the request, and return the result.

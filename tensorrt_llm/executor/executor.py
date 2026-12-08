@@ -36,11 +36,13 @@ from ..llmapi.tokenizer import TokenizerBase
 from ..llmapi.utils import (enable_llm_debug,
                             enable_worker_single_process_for_tp1, logger_debug,
                             print_colored)
+from ..retire_params import RetireParams
 from ..sampling_params import LogprobParams, SamplingParams
 from ..scheduling_params import SchedulingParams
 from .request import (DEFAULT_REQUEST_PRIORITY, GenerationRequest, LoRARequest,
                       PostprocParams, PromptAdapterRequest)
 from .result import GenerationResult, IterationResult
+from .retire import RetireFrontend
 from .utils import (PostprocWorkerConfig, ProcessPoolExecutorSession,
                     RequestError)
 
@@ -135,6 +137,7 @@ class GenerationExecutor(ABC):
                                                 list]] = None,
         priority: float = DEFAULT_REQUEST_PRIORITY,
         kv_hints: Optional[KvHintsInput] = None,
+        retire_params: Optional[RetireParams] = None,
     ) -> GenerationResult:
         """Generate output for the given prompt token ids in the asynchronous mode.
         Asynchronous generation accepts single prompt only.
@@ -168,8 +171,12 @@ class GenerationExecutor(ABC):
             arrival_time=arrival_time,
             encoder_input_token_ids=encoder_input_token_ids,
             priority=priority,
-            kv_hints=kv_hints)
-        result = self.submit(request)
+            kv_hints=kv_hints,
+            retire_params=retire_params)
+        if retire_params is None:
+            result = self.submit(request)
+        else:
+            result = self._submit_versioned(request, retire_params)
         # release memory in time
         if hasattr(request, "multimodal_params"):
             del request.multimodal_params
@@ -230,6 +237,29 @@ class GenerationExecutor(ABC):
             futures = futures[0]
 
         return futures
+
+    def _submit_versioned(self, request: GenerationRequest,
+                          retire_params: RetireParams) -> GenerationResult:
+        """Submit a RETIRE version after revoking the version it supersedes.
+
+        If submission fails, the scope still advanced: the predecessor stays
+        revoked and the next request of the scope uses the following epoch.
+        """
+        RetireFrontend.check_enabled()
+        sampling_params = request.sampling_params
+        if (sampling_params.use_beam_search or sampling_params.n > 1
+                or sampling_params.best_of > 1):
+            raise ValueError(
+                "retire_params supports a single sampled sequence per request")
+        frontend = self.__dict__.get("_retire_frontend")
+        if frontend is None:
+            frontend = self.__dict__.setdefault("_retire_frontend",
+                                                RetireFrontend())
+        gate = frontend.advance(retire_params)
+        result = self.submit(request)
+        result._retire_gate = gate
+        frontend.bind(retire_params, gate, result.queue)
+        return result
 
     def _get_next_client_id(self) -> int:
         # (self._last_client_id + 1) % UINT64_MAX

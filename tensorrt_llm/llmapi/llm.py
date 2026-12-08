@@ -60,6 +60,7 @@ from ..inputs import (PromptInputs, TokensPrompt, create_input_processor,
                       create_input_processor_with_hash,
                       maybe_compute_mm_embed_cumsum, prompt_inputs)
 from ..logger import logger
+from ..retire_params import RetireParams
 from ..sampling_params import LogitsProcessor, SamplingParams
 from ..scheduling_params import SchedulingParams
 from ._load_balance_env import LAUNCH_QUEUES_ENV, configure_moe_launch_queues
@@ -922,6 +923,7 @@ class BaseLLM:
         cache_salt: Optional[str] = None,
         priority: float = DEFAULT_REQUEST_PRIORITY,
         kv_hints: Optional[KvHintsInput] = None,
+        retire_params: Optional[RetireParams] = None,
     ) -> RequestOutput:
         """Generate output for the given prompt in the asynchronous mode.
         Asynchronous generation accepts single prompt only.
@@ -941,6 +943,7 @@ class BaseLLM:
             cache_salt (str, optional): If specified, KV cache will be salted with the provided string to limit the kv cache reuse to the requests with the same string. Defaults to None.
             priority (float): The scheduling priority for the request, in the range [0, 1]. Higher values indicate higher priority. Defaults to 0.5.
             kv_hints (tensorrt_llm.kv_hints.protocol.KvHintsInput, optional): Prototype typed or raw JSON KV hint metadata from a trusted caller. Unknown versions, oversized envelopes and malformed hints are ignored at admission. Payloads are transported without executing actions or selecting a source. Defaults to None.
+            retire_params (tensorrt_llm.retire_params.RetireParams, optional): Prototype versioned execution (RETIRE). Submitting epoch ``e + 1`` of a scope supersedes epoch ``e``: the older result raises ``RequestSupersededError`` instead of returning further output, and this request may reuse the KV cache the older one committed. Requires ``TRTLLM_ENABLE_RETIRE=1``. Defaults to None.
 
         Returns:
             tensorrt_llm.llmapi.llm.RequestOutput: The output data of the completion request to the LLM.
@@ -1032,6 +1035,7 @@ class BaseLLM:
             encoder_input_token_ids=encoder_input_token_ids,
             priority=priority,
             kv_hints=kv_hints,
+            retire_params=retire_params,
         )
 
         if sampling_params.return_perf_metrics:

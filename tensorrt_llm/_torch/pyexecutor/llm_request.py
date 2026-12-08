@@ -1176,6 +1176,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
             logprobs_mode)  # handle passed a raw string
         self.py_disaggregated_params = None
         self.py_conversation_params = None
+        # RETIRE scope and epoch, when the request is a versioned execution.
+        self.py_retire_params = None
         # Prompt tokens beyond the conversation's previous turn, set by the
         # conversation-aware attention-DP router; None when not estimated.
         self.py_uncached_prefill_tokens: int | None = None
@@ -2152,6 +2154,7 @@ def executor_request_to_llm_request(
     llm_request.py_original_end_id = inputs.original_end_id
     llm_request.py_disaggregated_params = inputs.disaggregated_params
     llm_request.py_conversation_params = inputs.conversation_params
+    llm_request.py_retire_params = inputs.retire_params
     # Published by the attention-DP router before this conversion, if at all.
     llm_request.py_uncached_prefill_tokens = inputs.uncached_prefill_tokens
     llm_request.py_kv_hints = inputs.kv_hints

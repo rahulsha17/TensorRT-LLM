@@ -10,6 +10,7 @@ from tensorrt_llm.bindings.executor import Request
 from tensorrt_llm.conversation_params import ConversationParams
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
 from tensorrt_llm.kv_hints.protocol import KvHintsSnapshot
+from tensorrt_llm.retire_params import RetireParams
 from tensorrt_llm.sampling_params import EmbeddingBias, LogitsProcessor, LogprobMode
 from tensorrt_llm.scheduling_params import SchedulingParams
 
@@ -39,6 +40,7 @@ class PythonRequestInputs:
     arrival_time: float | None = None
     original_end_id: int | None = None
     conversation_params: ConversationParams | None = None
+    retire_params: RetireParams | None = None
     uncached_prefill_tokens: int | None = None
     kv_hints: KvHintsSnapshot | None = None
     watermarking: bool | None = None
@@ -72,6 +74,7 @@ class PythonRequestInputs:
             arrival_time=getattr(request, "py_arrival_time", None),
             original_end_id=getattr(request, "py_original_end_id", request.end_id),
             conversation_params=getattr(request, "py_conversation_params", None),
+            retire_params=getattr(request, "py_retire_params", None),
             uncached_prefill_tokens=getattr(request, "py_uncached_prefill_tokens", None),
             kv_hints=getattr(request, "py_kv_hints", None),
             watermarking=getattr(request, "py_watermarking", None),

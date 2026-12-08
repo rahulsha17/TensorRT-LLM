@@ -1795,7 +1795,10 @@ _UNCARRIED_SAMPLING_DEFAULTS: tuple[tuple[str, object], ...] = (
     ("_decoder_output_token_prefix", ()),
 )
 # GenerationRequest fields likewise. ``arrival_time`` is carried via Request.arrival_time_ns.
-_UNCARRIED_REQUEST_DEFAULTS: tuple[tuple[str, object], ...] = (("prompt_adapter_request", None),)
+_UNCARRIED_REQUEST_DEFAULTS: tuple[tuple[str, object], ...] = (
+    ("prompt_adapter_request", None),
+    ("retire_params", None),
+)
 
 
 def _is_dense_embedding_bias(emb_bias: object) -> bool:
