@@ -130,8 +130,8 @@ def test_versioned_submit_requires_the_flag(monkeypatch):
 @pytest.mark.parametrize(
     "sampling",
     [
-        dict(n=2),
-        dict(best_of=2),
+        dict(n=2, temperature=0.8),
+        dict(best_of=2, temperature=0.8),
         dict(use_beam_search=True, n=2),
     ],
 )

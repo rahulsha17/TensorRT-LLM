@@ -240,7 +240,7 @@ def test_shutdown_waits_for_pending_revisions(retire, expected):
         patch.object(PyExecutor, "_has_pending_native_sends", return_value=False),
         patch.object(PyExecutor, "_has_pending_context_retirement", return_value=False),
     ):
-        assert executor.should_stop_processing() is expected
+        assert executor.should_stop_processing is expected
 
 
 def test_prefix_reset_releases_retained_prefixes_first():
