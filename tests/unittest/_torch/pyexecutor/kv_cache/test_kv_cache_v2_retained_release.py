@@ -70,7 +70,9 @@ def _request(request_id: int, *, is_dummy: bool = False) -> Mock:
 def test_retained_release_keeps_the_cache_open_until_released() -> None:
     manager, caches = _manager(7)
     cache = caches[7]
+    assert not manager.has_retained(7)
     manager.retain_on_release(7)
+    assert not manager.has_retained(7)
 
     manager.free_resources(_request(7))
 
@@ -79,6 +81,8 @@ def test_retained_release_keeps_the_cache_open_until_released() -> None:
     manager.index_mapper.remove_sequence.assert_called_once_with(7)
     assert 7 not in manager.kv_cache_map
     assert manager.num_retained_caches == 1
+    assert manager.has_retained(7)
+    assert not manager.has_retained(8)
     assert manager.retained_committed_tokens(7) is cache.committed_tokens
     manager.impl.clear_stats_excluded.assert_not_called()
 
@@ -88,6 +92,7 @@ def test_retained_release_keeps_the_cache_open_until_released() -> None:
     manager.impl.clear_stats_excluded.assert_called_once_with(7)
     manager.index_mapper.remove_sequence.assert_called_once_with(7)
     assert manager.num_retained_caches == 0
+    assert not manager.has_retained(7)
     assert manager.retained_committed_tokens(7) is None
     # Releasing twice closes once.
     assert manager.release_retained(7) is False

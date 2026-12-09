@@ -52,6 +52,9 @@ class FakeKVCacheManager:
     def cancel_retain_on_release(self, request_id):
         self.retain_requested.discard(request_id)
 
+    def has_retained(self, request_id):
+        return request_id in self.retained
+
     def retained_committed_tokens(self, request_id):
         return self.retained.get(request_id)
 
@@ -222,16 +225,23 @@ def test_certified_prefix_is_block_aligned_common_prefix(
     assert coordinator.stats.certified_tokens == expected
 
 
-def test_cold_successor_releases_hold_immediately(coordinator, kv):
+def test_cold_successor_releases_hold_at_the_next_flush(coordinator, kv):
     _handed_off(coordinator, kv, PROMPT, [99] * 12)
+
+    # The close waits for the executor's flush, after the next forward launch.
+    assert kv.released == []
+    assert coordinator.has_holds
+    assert coordinator.flush_releases()
 
     assert kv.released == [1]
     assert not coordinator.has_holds
+    assert not coordinator.flush_releases()
     assert coordinator.stats.cold_successors == 1
 
 
 def test_different_cache_namespace_is_never_certified(coordinator, kv):
     successor = _handed_off(coordinator, kv, PROMPT, PROMPT + [1, 2], cache_salt="other")
+    coordinator.flush_releases()
 
     assert successor.py_retire_certified_tokens == 0
     assert kv.released == [1]
@@ -247,6 +257,7 @@ def test_hold_is_released_once_successor_owns_a_cache(coordinator, kv):
     kv.kv_cache_map[2] = object()
     successor.prepopulated_prompt_len = 12
     coordinator.poll(live_ids={2}, unsynchronized_ids=set())
+    coordinator.flush_releases()
 
     assert kv.released == [1]
     assert successor.py_retire_adopted_tokens == 12
@@ -260,6 +271,7 @@ def test_adoption_shortfall_is_counted(coordinator, kv):
     kv.kv_cache_map[2] = object()
     successor.prepopulated_prompt_len = 4
     coordinator.poll(live_ids={2}, unsynchronized_ids=set())
+    coordinator.flush_releases()
 
     assert kv.released == [1]
     assert coordinator.stats.adoption_shortfalls == 1
@@ -269,6 +281,7 @@ def test_hold_is_released_when_successor_leaves_unadopted(coordinator, kv):
     _handed_off(coordinator, kv, PROMPT, PROMPT + [1, 2])
 
     coordinator.poll(live_ids=set(), unsynchronized_ids=set())
+    coordinator.flush_releases()
 
     assert kv.released == [1]
     assert coordinator.stats.abandoned_holds == 1
@@ -284,6 +297,7 @@ def test_hold_deadline_cannot_be_extended(coordinator, kv, clock):
     # Further polls do not move the deadline.
     clock.now += 0.1
     coordinator.poll(live_ids={2}, unsynchronized_ids=set())
+    coordinator.flush_releases()
 
     assert kv.released == [1]
     assert coordinator.stats.hold_timeouts == 1
@@ -333,6 +347,127 @@ def test_superseding_a_queued_successor_inherits_its_wait(coordinator, kv):
     successor = make_request(3, PROMPT + [5], epoch=2)
     coordinator.on_activated(successor)
     assert successor.py_retire_certified_tokens == 12
+
+
+def test_superseded_versions_are_not_scheduled_until_forgotten(coordinator, kv):
+    start(coordinator, make_request(1, PROMPT))
+    kv.kv_cache_map[1] = object()
+    assert set(coordinator.superseded_ids) == set()
+
+    coordinator.observe_queued([(2, RetireParams(scope_id="s", epoch=1))])
+    assert set(coordinator.superseded_ids) == {1}
+
+    # Live and awaiting its cancellation: excluded from scheduling.
+    coordinator.poll(live_ids={1, 2}, unsynchronized_ids={1})
+    assert set(coordinator.superseded_ids) == {1}
+
+    # Terminated, so no longer schedulable; the fence still waits for the
+    # in-flight batch.
+    kv.free(1, PROMPT)
+    coordinator.poll(live_ids={2}, unsynchronized_ids={1})
+    assert set(coordinator.superseded_ids) == set()
+    assert coordinator.is_fencing(2)
+
+
+def _activated_without_cache(coordinator, kv, clock):
+    """Version 2 adopts nothing yet: activated, holding no cache."""
+    successor = _handed_off(coordinator, kv, PROMPT, PROMPT + [1, 2])
+    assert successor.py_retire_certified_tokens == 12
+    clock.now += 1.0
+    coordinator.poll(live_ids={2}, unsynchronized_ids=set())
+    return successor
+
+
+def test_successor_superseded_before_its_cache_passes_the_hold_on(coordinator, kv, clock):
+    _activated_without_cache(coordinator, kv, clock)
+
+    cancelled = coordinator.observe_queued([(3, RetireParams(scope_id="s", epoch=2))])
+
+    assert cancelled == [2]
+    # Version 2 never had a cache, so nothing of it is retained.
+    assert kv.retain_requested == set()
+    assert set(coordinator.superseded_ids) == {2}
+    assert coordinator.stats.hold_handoffs == 1
+    # The hold stays while version 3 fences on version 2's drain.
+    assert coordinator.is_fencing(3)
+    coordinator.poll(live_ids={2, 3}, unsynchronized_ids=set())
+    coordinator.flush_releases()
+    assert kv.released == []
+    assert coordinator.is_fencing(3)
+
+    coordinator.poll(live_ids={3}, unsynchronized_ids=set())
+    assert not coordinator.is_fencing(3)
+    assert coordinator.stats.holds == 1
+    third = make_request(3, PROMPT + [7, 8], epoch=2)
+    coordinator.on_activated(third)
+    assert third.py_retire_certified_tokens == 12
+    # Version 2's certification is not counted twice.
+    assert coordinator.stats.certified_tokens == 12
+
+    kv.kv_cache_map[3] = object()
+    third.prepopulated_prompt_len = 12
+    coordinator.poll(live_ids={3}, unsynchronized_ids=set())
+    coordinator.flush_releases()
+    assert kv.released == [1]
+    assert coordinator.stats.abandoned_holds == 0
+    assert not coordinator.has_pending
+
+
+def test_a_handed_off_hold_keeps_its_deadline(coordinator, kv, clock):
+    _activated_without_cache(coordinator, kv, clock)
+    coordinator.observe_queued([(3, RetireParams(scope_id="s", epoch=2))])
+    coordinator.poll(live_ids={3}, unsynchronized_ids=set())
+
+    # Five seconds from the original fence, not from the handoff.
+    clock.now += 4.0
+    coordinator.poll(live_ids={3}, unsynchronized_ids=set())
+    coordinator.flush_releases()
+
+    assert kv.released == [1]
+    assert coordinator.stats.hold_timeouts == 1
+
+
+def test_stage_waits_are_recorded(coordinator, kv, clock):
+    start(coordinator, make_request(1, PROMPT))
+    kv.kv_cache_map[1] = object()
+    coordinator.observe_queued([(2, RetireParams(scope_id="s", epoch=1))])
+    clock.now += 0.25
+    kv.free(1, PROMPT)
+    coordinator.poll(live_ids={2}, unsynchronized_ids=set())
+    clock.now += 0.5
+    successor = make_request(2, PROMPT + [1], epoch=1)
+    coordinator.on_activated(successor)
+    clock.now += 2.0
+    kv.kv_cache_map[2] = object()
+    successor.prepopulated_prompt_len = 12
+    coordinator.poll(live_ids={2}, unsynchronized_ids=set())
+
+    stats = coordinator.stats
+    assert stats.fence_wait_s == pytest.approx(0.25)
+    assert stats.activation_wait_s == pytest.approx(0.5)
+    assert stats.admission_wait_s == pytest.approx(2.0)
+    assert stats.admitted_successors == 1
+
+
+def _scan_certify(committed, prompt):
+    limit = min(len(committed), len(prompt) - 1)
+    common = 0
+    while common < limit and committed[common] == prompt[common]:
+        common += 1
+    return common - common % TOKENS_PER_BLOCK
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_certification_matches_a_token_scan(coordinator, seed):
+    import random
+
+    rng = random.Random(seed)
+    committed = [rng.randrange(3) for _ in range(rng.randrange(0, 40))]
+    prompt = committed[: rng.randrange(0, len(committed) + 1)] + [
+        rng.randrange(3) for _ in range(rng.randrange(0, 12))
+    ]
+
+    assert coordinator._certify(committed, prompt) == _scan_certify(committed, prompt)
 
 
 def test_superseding_a_running_successor_drains_it(coordinator, kv):

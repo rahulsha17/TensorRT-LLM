@@ -34,6 +34,13 @@ RESUME / RECLAIM
     pages through the reuse tree. Once its cache exists, the predecessor's
     cache is closed. A hold that no successor adopts is closed when the
     successor leaves, and at the latest after a fixed, non-extendable deadline.
+    A successor superseded before it has a cache never ran, so the hold passes
+    to its own successor under the same deadline.
+
+A superseded predecessor is never scheduled again, so it drains after the
+batch already in flight. Closes are queued and run by ``flush_releases``,
+which the executor calls once the next forward step has been launched, so
+reclaiming overlaps GPU work instead of delaying the next schedule.
 
 This class only decides; the executor owns every request and resource.
 Physical release is always the KV cache manager's own close, and every
@@ -93,6 +100,8 @@ class RetainingKVCacheManager(Protocol):
 
     def cancel_retain_on_release(self, request_id: int) -> None: ...
 
+    def has_retained(self, request_id: int) -> bool: ...
+
     def retained_committed_tokens(self, request_id: int) -> Optional[Sequence]: ...
 
     def release_retained(self, request_id: int) -> bool: ...
@@ -114,6 +123,10 @@ class _Transition:
     hold_deadline: float = 0.0
     successor: Optional["LlmRequest"] = None
     certified_tokens: int = 0
+    # Clock readings for the per-stage waits in RetireStats.
+    queued_at: float = 0.0
+    fenced_at: Optional[float] = None
+    activated_at: Optional[float] = None
 
 
 @dataclass
@@ -136,6 +149,14 @@ class RetireStats:
     hold_timeouts: int = 0
     abandoned_holds: int = 0
     fence_iterations: int = 0
+    # Holds passed on from a successor superseded before it had a cache.
+    hold_handoffs: int = 0
+    # Seconds summed over revisions: queued until the fence opened, fence until
+    # activation, and activation until the successor had a cache.
+    fence_wait_s: float = 0.0
+    activation_wait_s: float = 0.0
+    admission_wait_s: float = 0.0
+    admitted_successors: int = 0
 
 
 class RetireCoordinator:
@@ -162,6 +183,10 @@ class RetireCoordinator:
         self._versions: Dict[int, str] = {}
         # Request id -> (cache salt, LoRA task) of each activated version.
         self._namespaces: Dict[int, Tuple[Optional[str], Optional[int]]] = {}
+        # Superseded versions that must not be scheduled again.
+        self._superseded: set[int] = set()
+        # Holds whose close waits for flush_releases.
+        self._pending_releases: List[int] = []
         self.stats = RetireStats()
 
     # ADVANCE -------------------------------------------------------------
@@ -178,6 +203,7 @@ class RetireCoordinator:
             superseded successors that never started.
         """
         to_cancel: List[int] = []
+        now = self._clock()
         for request_id, params in items:
             scope = self._scopes.get(params.scope_id)
             if scope is None:
@@ -203,8 +229,33 @@ class RetireCoordinator:
                 del self._transitions[predecessor_id]
                 self._versions.pop(predecessor_id, None)
                 pending.successor_id = request_id
+                pending.queued_at = now
                 self._transitions[request_id] = pending
                 to_cancel.append(predecessor_id)
+                continue
+            if (
+                pending is not None
+                and pending.hold_id is not None
+                and predecessor_id not in self._kv.kv_cache_map
+            ):
+                # The superseded version was activated but never had a cache,
+                # so it computed nothing: the hold it was waiting to adopt
+                # passes to this successor, which still fences on it.
+                del self._transitions[predecessor_id]
+                self.stats.certified_tokens -= pending.certified_tokens
+                self.stats.hold_handoffs += 1
+                self._transitions[request_id] = _Transition(
+                    scope_id=params.scope_id,
+                    successor_id=request_id,
+                    predecessor_id=predecessor_id,
+                    predecessor_namespace=pending.predecessor_namespace,
+                    hold_id=pending.hold_id,
+                    hold_deadline=pending.hold_deadline,
+                    queued_at=now,
+                )
+                self._superseded.add(predecessor_id)
+                to_cancel.append(predecessor_id)
+                self.stats.predecessors_cancelled += 1
                 continue
             transition = _Transition(
                 scope_id=params.scope_id,
@@ -213,13 +264,20 @@ class RetireCoordinator:
                 predecessor_namespace=(
                     self._namespaces.get(predecessor_id) if predecessor_id is not None else None
                 ),
+                queued_at=now,
             )
             self._transitions[request_id] = transition
             if predecessor_id is not None:
                 self._kv.retain_on_release(predecessor_id)
+                self._superseded.add(predecessor_id)
                 to_cancel.append(predecessor_id)
                 self.stats.predecessors_cancelled += 1
         return to_cancel
+
+    @property
+    def superseded_ids(self) -> Collection[int]:
+        """Superseded versions the executor must no longer schedule."""
+        return self._superseded
 
     # FENCE ---------------------------------------------------------------
 
@@ -272,15 +330,18 @@ class RetireCoordinator:
         if predecessor_id is not None:
             if predecessor_id in live_ids or predecessor_id in unsynchronized_ids:
                 return
-            if self._kv.retained_committed_tokens(predecessor_id) is not None:
+            if transition.hold_id is None and self._kv.has_retained(predecessor_id):
                 transition.hold_id = predecessor_id
                 transition.hold_deadline = now + self._hold_timeout_s
                 self.stats.holds += 1
             else:
-                # Terminated without a cache, or before the revision arrived.
+                # Terminated without a cache, before the revision arrived, or
+                # after a handoff that already carries the hold.
                 self._kv.cancel_retain_on_release(predecessor_id)
             self._forget_version(predecessor_id)
         transition.fenced = True
+        transition.fenced_at = now
+        self.stats.fence_wait_s += now - transition.queued_at
 
     def _poll_hold(self, transition: _Transition, successor_live: bool, now: float) -> None:
         successor = transition.successor
@@ -288,6 +349,9 @@ class RetireCoordinator:
             adopted = int(getattr(successor, "prepopulated_prompt_len", 0))
             successor.py_retire_adopted_tokens = adopted
             self.stats.adopted_tokens += adopted
+            if transition.activated_at is not None:
+                self.stats.admission_wait_s += now - transition.activated_at
+                self.stats.admitted_successors += 1
             if adopted < transition.certified_tokens:
                 self.stats.adoption_shortfalls += 1
                 logger.warning(
@@ -334,6 +398,10 @@ class RetireCoordinator:
         if transition is None:
             return
         transition.successor = request
+        now = self._clock()
+        transition.activated_at = now
+        if transition.fenced_at is not None:
+            self.stats.activation_wait_s += now - transition.fenced_at
         certified = 0
         if transition.hold_id is not None and transition.predecessor_namespace == namespace:
             committed = self._kv.retained_committed_tokens(transition.hold_id)
@@ -347,18 +415,35 @@ class RetireCoordinator:
                 self._release_hold(transition)
 
     def _certify(self, committed: Sequence, prompt: Sequence[int]) -> int:
-        limit = min(len(committed), len(prompt) - 1)
-        common = 0
-        while common < limit and committed[common] == prompt[common]:
-            common += 1
+        """Whole blocks of the common prefix, short of the prompt's last token.
+
+        Prefix equality is monotone in length, so a binary search over block
+        counts with slice comparisons finds the same boundary as a token scan.
+        """
         tokens_per_block = self._kv.tokens_per_block
-        return common - common % tokens_per_block
+        lo, hi = 0, max(0, min(len(committed), len(prompt) - 1)) // tokens_per_block
+
+        def same(blocks: int) -> bool:
+            end = blocks * tokens_per_block
+            return list(committed[:end]) == list(prompt[:end])
+
+        if same(hi):
+            return hi * tokens_per_block
+        while lo < hi - 1:
+            mid = (lo + hi) // 2
+            if same(mid):
+                lo = mid
+            else:
+                hi = mid
+        return lo * tokens_per_block
 
     # RECLAIM -------------------------------------------------------------
 
     @property
     def has_holds(self) -> bool:
-        return any(t.hold_id is not None for t in self._transitions.values())
+        return bool(self._pending_releases) or any(
+            t.hold_id is not None for t in self._transitions.values()
+        )
 
     @property
     def has_pending(self) -> bool:
@@ -370,21 +455,32 @@ class RetireCoordinator:
         return bool(self._transitions or self._versions or self._rejected)
 
     def release_all(self) -> None:
-        """Close every retained cache; transitions continue without a hold."""
+        """Close every retained cache now; transitions continue without a hold."""
         for transition in self._transitions.values():
             if transition.hold_id is not None:
                 self._release_hold(transition)
+        self.flush_releases()
+
+    def flush_releases(self) -> bool:
+        """Close the holds released since the last flush. Returns whether any were."""
+        if not self._pending_releases:
+            return False
+        pending, self._pending_releases = self._pending_releases, []
+        for hold_id in pending:
+            self._kv.release_retained(hold_id)
+        return True
 
     def _release_hold(self, transition: _Transition) -> None:
         hold_id = transition.hold_id
         transition.hold_id = None
         if hold_id is not None:
-            self._kv.release_retained(hold_id)
+            self._pending_releases.append(hold_id)
 
     def _end(self, successor_id: int) -> None:
         self._transitions.pop(successor_id, None)
 
     def _forget_version(self, request_id: int) -> None:
+        self._superseded.discard(request_id)
         scope_id = self._versions.pop(request_id, None)
         self._namespaces.pop(request_id, None)
         scope = self._scopes.get(scope_id) if scope_id is not None else None

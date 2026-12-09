@@ -10372,6 +10372,10 @@ class KVCacheManagerV2(BaseResourceManager):
         self._retained_caches[request_id] = kv_cache
         return True
 
+    def has_retained(self, request_id: int) -> bool:
+        """Whether a cache is retained for this request, without copying its tokens."""
+        return bool(self._retained_caches) and request_id in self._retained_caches
+
     def retained_committed_tokens(self, request_id: int) -> Optional[list[TokenIdExt]]:
         """The committed tokens of a retained cache, or None if none is retained."""
         if not self._retained_caches:

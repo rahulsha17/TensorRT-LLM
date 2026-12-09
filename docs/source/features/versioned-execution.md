@@ -38,8 +38,8 @@ a consumer blocked on the old result wakes with `RequestSupersededError`.
 In the executor, a revision proceeds in stages:
 
 1. **Advance.** The predecessor is cancelled through the usual cancellation
-   path. Its KV cache manager is asked to keep its cache open when the request
-   is released.
+   path and is not scheduled again. Its KV cache manager is asked to keep its
+   cache open when the request is released.
 2. **Fence.** The successor stays in the waiting queue until the predecessor
    has been terminated and no batch that is still in flight includes it. The
    successor never runs while the predecessor's kernels may still write KV.
@@ -51,10 +51,13 @@ In the executor, a revision proceeds in stages:
    prefix reuse. No pages are written in place or shared outside the radix tree.
 5. **Reclaim.** The retained cache is closed when the successor's own cache
    exists, when the successor leaves the engine, when the hold reaches its
-   deadline, or at prefix-cache reset and shutdown.
+   deadline, or at prefix-cache reset and shutdown. Closes run after the next
+   forward step is launched, so they overlap GPU work. A successor superseded
+   before it has a cache passes the hold to its own successor.
 
 Each retained cache is held for at most `TRTLLM_RETIRE_HOLD_TIMEOUT_S` seconds
-(default 30), and the deadline is never extended. Retained caches keep the
+(default 30), and the deadline is never extended, including when the hold
+passes to a later version. Retained caches keep the
 scheduler's hold probe set and keep `should_stop_processing` false until they
 are released.
 

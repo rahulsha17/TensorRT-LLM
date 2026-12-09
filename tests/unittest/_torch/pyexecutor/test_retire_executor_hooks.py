@@ -170,6 +170,8 @@ def test_poll_is_skipped_with_nothing_to_advance():
     executor._retire_poll(executor.waiting_queue)
 
     retire.poll.assert_not_called()
+    # Releases left by an iteration without a forward step still close.
+    retire.flush_releases.assert_called_once_with()
 
 
 class _RecordingQueue(FCFSWaitingQueue):
@@ -208,6 +210,41 @@ def test_admission_is_unchanged_without_fencing(retire):
     assert popped == [1, 2, 3]
     assert len(queue) == 0
     assert queue.admitted == [1, 2, 3]
+
+
+class _ReachedScheduler(Exception):
+    pass
+
+
+@pytest.mark.parametrize("superseded", [set(), {1}])
+def test_superseded_versions_are_not_scheduled(superseded):
+    predecessor, other = (
+        Mock(py_request_id=1, lora_task_id=None),
+        Mock(py_request_id=2, lora_task_id=None),
+    )
+    retire = Mock(superseded_ids=superseded)
+    executor = make_partial_executor(
+        _retire=retire,
+        active_requests=[predecessor, other],
+        kv_cache_manager=Mock(),
+        scheduler=Mock(),
+        ctx_decoder_batcher=None,
+        _pending_response_terminations=[],
+    )
+    executor.scheduler.schedule_request.side_effect = _ReachedScheduler
+    executor._held_transfer_failures = lambda: {}
+
+    with (
+        patch.object(PyExecutor, "_cancelled_disagg_model_request_ids", return_value=set()),
+        patch.object(PyExecutor, "_maybe_record_hang_diagnostic_phase"),
+        pytest.raises(_ReachedScheduler),
+    ):
+        executor._schedule()
+
+    expected = [other] if superseded else [predecessor, other]
+    executor.scheduler.schedule_request.assert_called_once_with(expected, executor.inflight_req_ids)
+    # Exclusion is an admission decision: the request stays active.
+    assert executor.active_requests == [predecessor, other]
 
 
 # Shared predicates ----------------------------------------------------------

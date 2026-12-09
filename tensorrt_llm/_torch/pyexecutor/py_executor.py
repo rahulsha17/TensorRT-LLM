@@ -8219,6 +8219,10 @@ class PyExecutor:
                             batch_outputs = self._forward_step(scheduled_batch)
                             guided_batch_id = self._capturable_guided_batch_id()
 
+                        if getattr(self, "_retire", None) is not None:
+                            # Close released prefixes while the step runs.
+                            self._retire.flush_releases()
+
                         # None: _forward_step hit an exception and
                         # _handle_errors already failed the affected requests
                         # and enqueued their error responses. Skip this
@@ -9445,6 +9449,10 @@ class PyExecutor:
                 if defer_kv_close:
                     # Closes left by the previous iteration's terminations.
                     self.kv_cache_manager.flush_deferred_closes()
+                if getattr(self, "_retire", None) is not None:
+                    # Retained prefixes released this iteration close while
+                    # the forward step just queued runs.
+                    self._retire.flush_releases()
 
                 # Staged responses go out now, so the response threads work
                 # while this thread waits on the sampler event below.
@@ -11885,6 +11893,13 @@ class PyExecutor:
                 and self.disagg.supports_group_receive_cancellation is True):
             excluded_model_ids = excluded_model_ids | self._retiring_gen_model_ids(
                 self.active_requests)
+        retire = getattr(self, "_retire", None)
+        if retire is not None and retire.superseded_ids:
+            # A superseded version runs no further step; it drains after the
+            # batch already in flight, which is all the fence waits for.
+            cancelled_model_ids = cancelled_model_ids | set(
+                retire.superseded_ids)
+            excluded_model_ids = excluded_model_ids | cancelled_model_ids
         held_failures = self._held_transfer_failures()
         if held_failures and self.dist.pp_size == 1:
             held_requests = [req for req, _ in held_failures.values()]
@@ -12100,6 +12115,8 @@ class PyExecutor:
 
     def _retire_poll(self, waiting_queue: WaitingQueue) -> None:
         """Advance revisions: fence, hand off and reclaim retained prefixes."""
+        # Releases left by an iteration that launched no forward step.
+        self._retire.flush_releases()
         if not self._retire.needs_poll:
             return
         live_ids = {item.id for item in waiting_queue}
