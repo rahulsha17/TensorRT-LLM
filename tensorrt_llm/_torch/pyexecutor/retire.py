@@ -35,7 +35,9 @@ RESUME / RECLAIM
     cache is closed. A hold that no successor adopts is closed when the
     successor leaves, and at the latest after a fixed, non-extendable deadline.
     A successor superseded before it has a cache never ran, so the hold passes
-    to its own successor under the same deadline.
+    to its own successor under the same deadline. A hold never costs another
+    request its place: once an allocation fails while a cache is retained,
+    every hold is closed, and its prefix stays reusable until evicted.
 
 A superseded predecessor is never scheduled again, so it drains after the
 batch already in flight. Closes are queued and run by ``flush_releases``,
@@ -106,6 +108,8 @@ class RetainingKVCacheManager(Protocol):
 
     def release_retained(self, request_id: int) -> bool: ...
 
+    def take_retained_capacity_failures(self) -> int: ...
+
 
 @dataclass
 class _Transition:
@@ -148,6 +152,8 @@ class RetireStats:
     adoption_shortfalls: int = 0
     hold_timeouts: int = 0
     abandoned_holds: int = 0
+    # Holds released because an allocation failed while they were kept.
+    pressure_releases: int = 0
     fence_iterations: int = 0
     # Holds passed on from a successor superseded before it had a cache.
     hold_handoffs: int = 0
@@ -300,6 +306,10 @@ class RetireCoordinator:
                 executor has not synchronized yet.
         """
         now = self._clock()
+        # A failed allocation means retained pages are now in the way of
+        # running or admitting a request; release every hold, this poll's
+        # included, so their prefixes become evictable like any other.
+        pressure = self._kv.take_retained_capacity_failures() > 0
         for successor_id, transition in list(self._transitions.items()):
             if not transition.fenced:
                 self._poll_fence(transition, live_ids, unsynchronized_ids, now)
@@ -308,6 +318,9 @@ class RetireCoordinator:
                     continue
             if transition.hold_id is not None:
                 self._poll_hold(transition, successor_id in live_ids, now)
+            if transition.hold_id is not None and pressure:
+                self.stats.pressure_releases += 1
+                self._release_hold(transition)
             if transition.hold_id is None and (
                 transition.successor is not None or successor_id not in live_ids
             ):

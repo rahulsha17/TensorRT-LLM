@@ -45,6 +45,7 @@ class FakeKVCacheManager:
         self.retain_requested = set()
         self.retained = {}
         self.released = []
+        self.capacity_failures = 0
 
     def retain_on_release(self, request_id):
         self.retain_requested.add(request_id)
@@ -64,6 +65,10 @@ class FakeKVCacheManager:
             return False
         self.released.append(request_id)
         return True
+
+    def take_retained_capacity_failures(self):
+        failures, self.capacity_failures = self.capacity_failures, 0
+        return failures
 
     # Executor-side effect of free_resources on a request with a cache.
     def free(self, request_id, committed_tokens):
@@ -301,6 +306,54 @@ def test_hold_deadline_cannot_be_extended(coordinator, kv, clock):
 
     assert kv.released == [1]
     assert coordinator.stats.hold_timeouts == 1
+
+
+def test_failed_allocation_releases_an_adopted_successors_hold(coordinator, kv):
+    successor = _handed_off(coordinator, kv, PROMPT, PROMPT + [1, 2])
+    assert successor.py_retire_certified_tokens == 12
+
+    kv.capacity_failures = 1
+    coordinator.poll(live_ids={2}, unsynchronized_ids=set())
+    coordinator.flush_releases()
+
+    assert kv.released == [1]
+    assert coordinator.stats.pressure_releases == 1
+    assert not coordinator.has_pending
+    # The failure is consumed: a later poll releases nothing more.
+    coordinator.poll(live_ids={2}, unsynchronized_ids=set())
+    assert coordinator.stats.pressure_releases == 1
+
+
+def test_failed_allocation_releases_a_hold_taken_in_the_same_poll(coordinator, kv):
+    start(coordinator, make_request(1, PROMPT))
+    kv.kv_cache_map[1] = object()
+    coordinator.observe_queued([(2, RetireParams(scope_id="s", epoch=1))])
+    kv.free(1, PROMPT)
+    kv.capacity_failures = 2
+
+    coordinator.poll(live_ids={2}, unsynchronized_ids=set())
+    coordinator.flush_releases()
+
+    assert kv.released == [1]
+    assert coordinator.stats.holds == 1
+    assert coordinator.stats.pressure_releases == 1
+    # The successor is still fenced open and is admitted cold.
+    assert not coordinator.is_fencing(2)
+    successor = make_request(2, PROMPT + [1, 2], epoch=1)
+    coordinator.validate(successor)
+    coordinator.on_activated(successor)
+    assert successor.py_retire_certified_tokens == 0
+
+
+def test_holds_survive_polls_without_failed_allocations(coordinator, kv):
+    _handed_off(coordinator, kv, PROMPT, PROMPT + [1, 2])
+
+    coordinator.poll(live_ids={2}, unsynchronized_ids=set())
+    coordinator.flush_releases()
+
+    assert kv.released == []
+    assert coordinator.has_holds
+    assert coordinator.stats.pressure_releases == 0
 
 
 def test_release_all_closes_every_hold_once(coordinator, kv):

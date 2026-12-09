@@ -2517,6 +2517,9 @@ class KVCacheManagerV2(BaseResourceManager):
     # Created by the first retain_on_release.
     _retain_on_release: Optional[set[int]] = None
     _retained_caches: Optional[Dict[int, "_KVCache"]] = None
+    # Allocations that failed while a retained cache was open, since the last
+    # take_retained_capacity_failures.
+    _retained_capacity_failures: int = 0
     # Whether the configured tiers have a level below the GPU, and whether all of them are remote levels, which retire
     # at run time when a transfer or their donor fails (see can_evict).
     _can_evict: bool = False
@@ -6992,6 +6995,7 @@ class KVCacheManagerV2(BaseResourceManager):
             if extra_slots > 0:
                 if not kv_cache.resize(kv_cache.capacity + extra_slots):
                     self._retained_generation_allocations[request_id] = retained
+                    self._note_capacity_failure()
                     return False
                 self._fill_fresh_kv_pages(request_id)
             self._allocated_draft_lens[request_id] = draft_slots
@@ -7005,6 +7009,7 @@ class KVCacheManagerV2(BaseResourceManager):
         pre_capacity = kv_cache.capacity
         new_capacity = pre_capacity + 1 + draft_slots
         if not kv_cache.resize(new_capacity):
+            self._note_capacity_failure()
             return False
         self._fill_fresh_kv_pages(req.py_request_id)
         self._log_window_crossing(req, kv_cache, pre_capacity, new_capacity, "generation")
@@ -7735,6 +7740,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 self.drop_context_allocation(req)
             elif req.is_first_context_chunk:
                 kv_cache.suspend()
+            self._note_capacity_failure()
             return False
         self._fill_fresh_kv_pages(req.py_request_id)
         self._log_window_crossing(req, kv_cache, pre_cap, capacity, "context")
@@ -10371,6 +10377,19 @@ class KVCacheManagerV2(BaseResourceManager):
         self._mixed_precision_low_prefix_len.pop(request_id, None)
         self._retained_caches[request_id] = kv_cache
         return True
+
+    def _note_capacity_failure(self) -> None:
+        if self._retained_caches:
+            self._retained_capacity_failures += 1
+
+    def take_retained_capacity_failures(self) -> int:
+        """Context or generation allocations that failed while a cache was retained.
+
+        Counts since the previous call, which resets the count.
+        """
+        failures = self._retained_capacity_failures
+        self._retained_capacity_failures = 0
+        return failures
 
     def has_retained(self, request_id: int) -> bool:
         """Whether a cache is retained for this request, without copying its tokens."""

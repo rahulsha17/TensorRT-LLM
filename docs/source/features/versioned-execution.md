@@ -51,7 +51,9 @@ In the executor, a revision proceeds in stages:
    prefix reuse. No pages are written in place or shared outside the radix tree.
 5. **Reclaim.** The retained cache is closed when the successor's own cache
    exists, when the successor leaves the engine, when the hold reaches its
-   deadline, or at prefix-cache reset and shutdown. Closes run after the next
+   deadline, when a KV allocation fails while any cache is retained, or at
+   prefix-cache reset and shutdown. A hold released early leaves its blocks
+   in the reuse tree, where they can be evicted. Closes run after the next
    forward step is launched, so they overlap GPU work. A successor superseded
    before it has a cache passes the hold to its own successor.
 

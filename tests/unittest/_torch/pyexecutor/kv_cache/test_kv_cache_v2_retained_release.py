@@ -218,3 +218,27 @@ def test_retention_is_refused_where_unsupported(attribute, value, reason) -> Non
     setattr(manager, attribute, value)
 
     assert reason in manager.retained_release_unsupported_reason()
+
+
+def test_failed_allocations_are_counted_only_while_a_cache_is_retained() -> None:
+    manager, caches = _manager(7, 8)
+    manager._ensure_generation_beam_width = lambda req, kv_cache: True
+    manager._generation_draft_slots = lambda req: 0
+    manager._has_cp_helix = False
+    caches[8].capacity = 10
+    caches[8].resize.return_value = False
+
+    assert manager.try_allocate_generation(_request(8)) is False
+    assert manager.take_retained_capacity_failures() == 0
+
+    manager.retain_on_release(7)
+    manager.free_resources(_request(7))
+    assert manager.try_allocate_generation(_request(8)) is False
+    assert manager.try_allocate_generation(_request(8)) is False
+
+    assert manager.take_retained_capacity_failures() == 2
+    # Taking the count resets it.
+    assert manager.take_retained_capacity_failures() == 0
+    manager.release_retained(7)
+    assert manager.try_allocate_generation(_request(8)) is False
+    assert manager.take_retained_capacity_failures() == 0
