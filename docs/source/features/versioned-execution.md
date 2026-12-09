@@ -54,12 +54,10 @@ In the executor, a revision proceeds in stages:
    deadline, when a KV allocation fails while any cache is retained, or at
    prefix-cache reset and shutdown. A hold released early leaves its blocks
    in the reuse tree, where they can be evicted. Closes run after the next
-   forward step is launched, so they overlap GPU work. A successor superseded
-   before it has a cache passes the hold to its own successor.
+   forward step is launched, so they overlap GPU work.
 
 Each retained cache is held for at most `TRTLLM_RETIRE_HOLD_TIMEOUT_S` seconds
-(default 30), and the deadline is never extended, including when the hold
-passes to a later version. Retained caches keep the
+(default 30), and the deadline is never extended. Retained caches keep the
 scheduler's hold probe set and keep `should_stop_processing` false until they
 are released.
 

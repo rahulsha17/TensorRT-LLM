@@ -12114,7 +12114,7 @@ class PyExecutor:
                 self.canceled_req_ids.append(request_id)
 
     def _retire_poll(self, waiting_queue: WaitingQueue) -> None:
-        """Advance revisions: fence, hand off and reclaim retained prefixes."""
+        """Advance revisions: fence and reclaim retained prefixes."""
         # Releases left by an iteration that launched no forward step.
         self._retire.flush_releases()
         if not self._retire.needs_poll:

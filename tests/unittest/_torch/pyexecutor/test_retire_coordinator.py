@@ -422,62 +422,31 @@ def test_superseded_versions_are_not_scheduled_until_forgotten(coordinator, kv):
     assert coordinator.is_fencing(2)
 
 
-def _activated_without_cache(coordinator, kv, clock):
-    """Version 2 adopts nothing yet: activated, holding no cache."""
+def test_successor_superseded_before_its_cache_leaves_its_hold_to_expire(coordinator, kv, clock):
     successor = _handed_off(coordinator, kv, PROMPT, PROMPT + [1, 2])
     assert successor.py_retire_certified_tokens == 12
-    clock.now += 1.0
     coordinator.poll(live_ids={2}, unsynchronized_ids=set())
-    return successor
-
-
-def test_successor_superseded_before_its_cache_passes_the_hold_on(coordinator, kv, clock):
-    _activated_without_cache(coordinator, kv, clock)
 
     cancelled = coordinator.observe_queued([(3, RetireParams(scope_id="s", epoch=2))])
 
     assert cancelled == [2]
-    # Version 2 never had a cache, so nothing of it is retained.
-    assert kv.retain_requested == set()
     assert set(coordinator.superseded_ids) == {2}
-    assert coordinator.stats.hold_handoffs == 1
-    # The hold stays while version 3 fences on version 2's drain.
+    # Version 3 fences on version 2, whose hold stays until version 2 leaves.
     assert coordinator.is_fencing(3)
     coordinator.poll(live_ids={2, 3}, unsynchronized_ids=set())
     coordinator.flush_releases()
     assert kv.released == []
-    assert coordinator.is_fencing(3)
 
     coordinator.poll(live_ids={3}, unsynchronized_ids=set())
+    coordinator.flush_releases()
+    assert kv.released == [1]
+    assert coordinator.stats.abandoned_holds == 1
     assert not coordinator.is_fencing(3)
-    assert coordinator.stats.holds == 1
     third = make_request(3, PROMPT + [7, 8], epoch=2)
+    coordinator.validate(third)
     coordinator.on_activated(third)
-    assert third.py_retire_certified_tokens == 12
-    # Version 2's certification is not counted twice.
-    assert coordinator.stats.certified_tokens == 12
-
-    kv.kv_cache_map[3] = object()
-    third.prepopulated_prompt_len = 12
-    coordinator.poll(live_ids={3}, unsynchronized_ids=set())
-    coordinator.flush_releases()
-    assert kv.released == [1]
-    assert coordinator.stats.abandoned_holds == 0
-    assert not coordinator.has_pending
-
-
-def test_a_handed_off_hold_keeps_its_deadline(coordinator, kv, clock):
-    _activated_without_cache(coordinator, kv, clock)
-    coordinator.observe_queued([(3, RetireParams(scope_id="s", epoch=2))])
-    coordinator.poll(live_ids={3}, unsynchronized_ids=set())
-
-    # Five seconds from the original fence, not from the handoff.
-    clock.now += 4.0
-    coordinator.poll(live_ids={3}, unsynchronized_ids=set())
-    coordinator.flush_releases()
-
-    assert kv.released == [1]
-    assert coordinator.stats.hold_timeouts == 1
+    # Version 2 had no cache, so version 3 starts cold.
+    assert third.py_retire_certified_tokens == 0
 
 
 def test_stage_waits_are_recorded(coordinator, kv, clock):

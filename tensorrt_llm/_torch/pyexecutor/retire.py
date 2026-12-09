@@ -34,8 +34,7 @@ RESUME / RECLAIM
     pages through the reuse tree. Once its cache exists, the predecessor's
     cache is closed. A hold that no successor adopts is closed when the
     successor leaves, and at the latest after a fixed, non-extendable deadline.
-    A successor superseded before it has a cache never ran, so the hold passes
-    to its own successor under the same deadline. A hold never costs another
+    A hold never costs another
     request its place: once an allocation fails while a cache is retained,
     every hold is closed, and its prefix stays reusable until evicted.
 
@@ -155,8 +154,6 @@ class RetireStats:
     # Holds released because an allocation failed while they were kept.
     pressure_releases: int = 0
     fence_iterations: int = 0
-    # Holds passed on from a successor superseded before it had a cache.
-    hold_handoffs: int = 0
     # Seconds summed over revisions: queued until the fence opened, fence until
     # activation, and activation until the successor had a cache.
     fence_wait_s: float = 0.0
@@ -239,30 +236,6 @@ class RetireCoordinator:
                 self._transitions[request_id] = pending
                 to_cancel.append(predecessor_id)
                 continue
-            if (
-                pending is not None
-                and pending.hold_id is not None
-                and predecessor_id not in self._kv.kv_cache_map
-            ):
-                # The superseded version was activated but never had a cache,
-                # so it computed nothing: the hold it was waiting to adopt
-                # passes to this successor, which still fences on it.
-                del self._transitions[predecessor_id]
-                self.stats.certified_tokens -= pending.certified_tokens
-                self.stats.hold_handoffs += 1
-                self._transitions[request_id] = _Transition(
-                    scope_id=params.scope_id,
-                    successor_id=request_id,
-                    predecessor_id=predecessor_id,
-                    predecessor_namespace=pending.predecessor_namespace,
-                    hold_id=pending.hold_id,
-                    hold_deadline=pending.hold_deadline,
-                    queued_at=now,
-                )
-                self._superseded.add(predecessor_id)
-                to_cancel.append(predecessor_id)
-                self.stats.predecessors_cancelled += 1
-                continue
             transition = _Transition(
                 scope_id=params.scope_id,
                 successor_id=request_id,
@@ -343,13 +316,12 @@ class RetireCoordinator:
         if predecessor_id is not None:
             if predecessor_id in live_ids or predecessor_id in unsynchronized_ids:
                 return
-            if transition.hold_id is None and self._kv.has_retained(predecessor_id):
+            if self._kv.has_retained(predecessor_id):
                 transition.hold_id = predecessor_id
                 transition.hold_deadline = now + self._hold_timeout_s
                 self.stats.holds += 1
             else:
-                # Terminated without a cache, before the revision arrived, or
-                # after a handoff that already carries the hold.
+                # Terminated without a cache, or before the revision arrived.
                 self._kv.cancel_retain_on_release(predecessor_id)
             self._forget_version(predecessor_id)
         transition.fenced = True
