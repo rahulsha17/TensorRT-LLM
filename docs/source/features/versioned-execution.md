@@ -49,9 +49,13 @@ In the executor, a revision proceeds in stages:
    at least one prompt token to compute.
 4. **Resume.** The successor matches the retained blocks through ordinary
    prefix reuse. No pages are written in place or shared outside the radix tree.
+   Once the fence opens, the retained cache is suspended: its pages stay owned
+   but may move to a lower cache level, so the hold does not occupy the GPU.
 5. **Reclaim.** The retained cache is closed when the successor's own cache
    exists, when the successor leaves the engine, when the hold reaches its
-   deadline, when a KV allocation fails while any cache is retained, or at
+   deadline, when a KV resume or allocation fails while a retained cache may
+   still hold GPU pages (before it is suspended, or when no lower cache level
+   has room for them), or at
    prefix-cache reset and shutdown. A hold released early leaves its blocks
    in the reuse tree, where they can be evicted. Closes run after the next
    forward step is launched, so they overlap GPU work.

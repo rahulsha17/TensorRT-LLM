@@ -2517,8 +2517,8 @@ class KVCacheManagerV2(BaseResourceManager):
     # Created by the first retain_on_release.
     _retain_on_release: Optional[set[int]] = None
     _retained_caches: Optional[Dict[int, "_KVCache"]] = None
-    # Allocations that failed while a retained cache was open, since the last
-    # take_retained_capacity_failures.
+    # Resumes and allocations that failed while a retained cache held GPU pages,
+    # since the last take_retained_capacity_failures.
     _retained_capacity_failures: int = 0
     # Whether the configured tiers have a level below the GPU, and whether all of them are remote levels, which retire
     # at run time when a transfer or their donor fails (see can_evict).
@@ -7631,6 +7631,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 # slots are reserved for local prefill.
                 kv_cache.enable_swa_scratch_reuse = False
             if not self._resume_context_cache(req, kv_cache):
+                self._note_capacity_failure()
                 return None
             return kv_cache.num_committed_tokens
 
@@ -7641,6 +7642,7 @@ class KVCacheManagerV2(BaseResourceManager):
             f"KV cache missing for non-first context chunk, request {req.py_request_id}"
         )
         if not self._resume_context_cache(req, kv_cache):
+            self._note_capacity_failure()
             return None
         return kv_cache.num_committed_tokens
 
@@ -10379,17 +10381,50 @@ class KVCacheManagerV2(BaseResourceManager):
         return True
 
     def _note_capacity_failure(self) -> None:
-        if self._retained_caches:
+        if self._retained_caches and self._retained_pages_may_hold_gpu():
             self._retained_capacity_failures += 1
 
+    def _retained_pages_may_hold_gpu(self) -> bool:
+        """Whether retained caches may be keeping pages on the GPU.
+
+        An active cache locks its pages there. A suspended one gives them up to
+        the next level down, which it cannot do when the GPU is the last level
+        or the last level is nearly full (under 1/16 of any pool available).
+        """
+        if any(kv_cache.is_active for kv_cache in self._retained_caches.values()):
+            return True
+        if not self.has_cache_tier_below_gpu:
+            return True
+        bottom = CacheLevel(len(self.impl.cache_tier_list) - 1)
+        return any(
+            stat.available * 16 < stat.total for stat in self._get_storage_statistics(bottom)
+        )
+
     def take_retained_capacity_failures(self) -> int:
-        """Context or generation allocations that failed while a cache was retained.
+        """Context resumes or allocations that failed while a retained cache held GPU pages.
 
         Counts since the previous call, which resets the count.
         """
         failures = self._retained_capacity_failures
         self._retained_capacity_failures = 0
         return failures
+
+    def suspend_retained(self, request_id: int) -> bool:
+        """Unlock a retained cache's pages so they can leave the GPU; ownership stays.
+
+        A suspended page moves down a cache level instead of being dropped, and a
+        successor that matches it resumes it like any other reused page. With no
+        level below the GPU the pages stay where they are. Returns whether a
+        retained, active cache was suspended. Call only once no batch in flight
+        reads the cache.
+        """
+        if not self._retained_caches:
+            return False
+        kv_cache = self._retained_caches.get(request_id)
+        if kv_cache is None or not kv_cache.is_active:
+            return False
+        kv_cache.suspend()
+        return True
 
     def has_retained(self, request_id: int) -> bool:
         """Whether a cache is retained for this request, without copying its tokens."""

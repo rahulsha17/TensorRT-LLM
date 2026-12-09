@@ -225,6 +225,8 @@ def test_failed_allocations_are_counted_only_while_a_cache_is_retained() -> None
     manager._ensure_generation_beam_width = lambda req, kv_cache: True
     manager._generation_draft_slots = lambda req: 0
     manager._has_cp_helix = False
+    # The GPU is the only cache level, so a retained cache always holds GPU pages.
+    manager.impl.cache_tier_list = [object()]
     caches[8].capacity = 10
     caches[8].resize.return_value = False
 
@@ -242,3 +244,48 @@ def test_failed_allocations_are_counted_only_while_a_cache_is_retained() -> None
     manager.release_retained(7)
     assert manager.try_allocate_generation(_request(8)) is False
     assert manager.take_retained_capacity_failures() == 0
+
+
+def test_a_suspended_retained_cache_is_not_pressure_with_a_lower_level() -> None:
+    manager, caches = _manager(7, 8)
+    manager._ensure_generation_beam_width = lambda req, kv_cache: True
+    manager._generation_draft_slots = lambda req: 0
+    manager._has_cp_helix = False
+    manager.impl.cache_tier_list = [object(), object()]
+    manager.impl.any_remote_level_failed = False
+    caches[8].capacity = 10
+    caches[8].resize.return_value = False
+    manager.retain_on_release(7)
+    manager.free_resources(_request(7))
+
+    caches[7].is_active = True
+    assert manager.try_allocate_generation(_request(8)) is False
+    assert manager.take_retained_capacity_failures() == 1
+
+    caches[7].is_active = False
+    manager.impl.get_storage_statistics.return_value = [Mock(total=1600, available=800)]
+    assert manager.try_allocate_generation(_request(8)) is False
+    assert manager.take_retained_capacity_failures() == 0
+
+    # A nearly full lower level leaves suspended pages on the GPU.
+    manager.impl.get_storage_statistics.return_value = [Mock(total=1600, available=99)]
+    assert manager.try_allocate_generation(_request(8)) is False
+    assert manager.take_retained_capacity_failures() == 1
+
+
+def test_suspend_retained_unlocks_only_an_active_retained_cache() -> None:
+    manager, caches = _manager(7, 8)
+    assert manager.suspend_retained(7) is False
+
+    manager.retain_on_release(7)
+    manager.free_resources(_request(7))
+    caches[7].is_active = True
+    assert manager.suspend_retained(7) is True
+    caches[7].suspend.assert_called_once_with()
+
+    caches[7].is_active = False
+    assert manager.suspend_retained(7) is False
+    caches[7].suspend.assert_called_once_with()
+    # A live, unretained cache is never touched.
+    assert manager.suspend_retained(8) is False
+    caches[8].suspend.assert_not_called()

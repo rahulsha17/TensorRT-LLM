@@ -46,6 +46,7 @@ class FakeKVCacheManager:
         self.retained = {}
         self.released = []
         self.capacity_failures = 0
+        self.suspended = []
 
     def retain_on_release(self, request_id):
         self.retain_requested.add(request_id)
@@ -64,6 +65,12 @@ class FakeKVCacheManager:
         if self.retained.pop(request_id, None) is None:
             return False
         self.released.append(request_id)
+        return True
+
+    def suspend_retained(self, request_id):
+        if request_id not in self.retained or request_id in self.suspended:
+            return False
+        self.suspended.append(request_id)
         return True
 
     def take_retained_capacity_failures(self):
@@ -181,6 +188,7 @@ def test_predecessor_freed_without_cache_withdraws_retention(coordinator, kv):
     assert not coordinator.is_fencing(2)
     assert not coordinator.has_holds
     assert kv.retain_requested == set()
+    assert kv.suspended == []
 
 
 def test_revision_after_predecessor_finished_does_not_cancel(coordinator, kv):
@@ -354,6 +362,21 @@ def test_holds_survive_polls_without_failed_allocations(coordinator, kv):
     assert kv.released == []
     assert coordinator.has_holds
     assert coordinator.stats.pressure_releases == 0
+
+
+def test_held_cache_is_suspended_once_the_fence_opens(coordinator, kv):
+    start(coordinator, make_request(1, PROMPT))
+    kv.kv_cache_map[1] = object()
+    coordinator.observe_queued([(2, RetireParams(scope_id="s", epoch=1))])
+    kv.free(1, PROMPT)
+
+    # Still in the batch in flight: not suspended yet.
+    coordinator.poll(live_ids={2}, unsynchronized_ids={1})
+    assert kv.suspended == []
+
+    coordinator.poll(live_ids={2}, unsynchronized_ids=set())
+    assert kv.suspended == [1]
+    assert coordinator.has_holds
 
 
 def test_release_all_closes_every_hold_once(coordinator, kv):

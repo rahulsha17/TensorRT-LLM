@@ -34,9 +34,12 @@ RESUME / RECLAIM
     pages through the reuse tree. Once its cache exists, the predecessor's
     cache is closed. A hold that no successor adopts is closed when the
     successor leaves, and at the latest after a fixed, non-extendable deadline.
-    A hold never costs another
-    request its place: once an allocation fails while a cache is retained,
-    every hold is closed, and its prefix stays reusable until evicted.
+    A held cache is suspended once the fence opens, so its pages may move to a
+    lower cache level instead of occupying the GPU. A hold never costs another
+    request its place: once a resume or allocation fails while a retained cache
+    may hold GPU pages (it is not yet suspended, the GPU is the last cache
+    level, or the last level is nearly full), every hold is closed, and its
+    prefix stays reusable until evicted.
 
 A superseded predecessor is never scheduled again, so it drains after the
 batch already in flight. Closes are queued and run by ``flush_releases``,
@@ -102,6 +105,8 @@ class RetainingKVCacheManager(Protocol):
     def cancel_retain_on_release(self, request_id: int) -> None: ...
 
     def has_retained(self, request_id: int) -> bool: ...
+
+    def suspend_retained(self, request_id: int) -> bool: ...
 
     def retained_committed_tokens(self, request_id: int) -> Optional[Sequence]: ...
 
@@ -279,9 +284,9 @@ class RetireCoordinator:
                 executor has not synchronized yet.
         """
         now = self._clock()
-        # A failed allocation means retained pages are now in the way of
-        # running or admitting a request; release every hold, this poll's
-        # included, so their prefixes become evictable like any other.
+        # A failed resume or allocation while retained pages sit on the GPU
+        # means they are in the way of running or admitting a request; release
+        # every hold, this poll's included, so their prefixes become evictable.
         pressure = self._kv.take_retained_capacity_failures() > 0
         for successor_id, transition in list(self._transitions.items()):
             if not transition.fenced:
@@ -320,6 +325,9 @@ class RetireCoordinator:
                 transition.hold_id = predecessor_id
                 transition.hold_deadline = now + self._hold_timeout_s
                 self.stats.holds += 1
+                # Nothing in flight reads it any more: let its pages leave
+                # the GPU while the hold keeps them owned.
+                self._kv.suspend_retained(predecessor_id)
             else:
                 # Terminated without a cache, or before the revision arrived.
                 self._kv.cancel_retain_on_release(predecessor_id)
