@@ -43,6 +43,9 @@ In the executor, a revision proceeds in stages:
 2. **Fence.** The successor stays in the waiting queue until the predecessor
    has been terminated and no batch that is still in flight includes it. The
    successor never runs while the predecessor's kernels may still write KV.
+   Once admitted, the successor takes its predecessor's place in admission
+   order: it goes ahead of requests that arrived after the first version of
+   its scope, as that version would have.
 3. **Align.** When the successor is activated, the certified prefix is the
    longest common token prefix of the two versions, limited to tokens the
    predecessor committed. It is rounded down to whole blocks and always leaves
@@ -64,6 +67,12 @@ Each retained cache is held for at most `TRTLLM_RETIRE_HOLD_TIMEOUT_S` seconds
 (default 30), and the deadline is never extended. Retained caches keep the
 scheduler's hold probe set and keep `should_stop_processing` false until they
 are released.
+
+With the flag on, the scheduler also lets a context request that cannot get
+KV pages recompute-pause a newer started request once no decode request holds
+GPU pages, even with a cache tier below GPU. Without this, partial prefills
+that each hold GPU pages and each need more can stall admission when the GPU
+cache is small.
 
 Requests that do not set `retire_params` take the same path as before, and so
 does every request when the flag is off.

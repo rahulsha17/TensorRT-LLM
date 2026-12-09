@@ -25,6 +25,9 @@ FENCE
     The successor stays in the waiting queue until the predecessor has been
     terminated through ``_terminate_request`` and is in no batch whose sampling
     the executor has not yet synchronized. Only then may the successor run.
+    A successor takes its predecessor's place in admission order, so a
+    revision is admitted ahead of work that arrived after the version it
+    replaces, as that version would have been.
 ALIGN
     At activation, the certified prefix is the longest common prefix of the
     predecessor's committed tokens and the successor's prompt, in whole
@@ -35,8 +38,8 @@ RESUME / RECLAIM
     cache is closed. A hold that no successor adopts is closed when the
     successor leaves, and at the latest after a fixed, non-extendable deadline.
     A held cache is suspended once the fence opens, so its pages may move to a
-    lower cache level instead of occupying the GPU. A hold never costs another
-    request its place: once a resume or allocation fails while a retained cache
+    lower cache level instead of occupying the GPU. A hold never blocks
+    another request: once a resume or allocation fails while a retained cache
     may hold GPU pages (it is not yet suspended, the GPU is the last cache
     level, or the last level is nearly full), every hold is closed, and its
     prefix stays reusable until evicted.
@@ -189,6 +192,9 @@ class RetireCoordinator:
         self._rejected: Dict[int, str] = {}
         # Request id -> scope id of each queued or running version.
         self._versions: Dict[int, str] = {}
+        # Successor request id -> the request id whose arrival orders its
+        # admission: that of the first version of its scope still in line.
+        self._places: Dict[int, int] = {}
         # Request id -> (cache salt, LoRA task) of each activated version.
         self._namespaces: Dict[int, Tuple[Optional[str], Optional[int]]] = {}
         # Superseded versions that must not be scheduled again.
@@ -230,6 +236,8 @@ class RetireCoordinator:
             predecessor_id = scope.owner_id
             scope.owner_id = request_id
             self._versions[request_id] = params.scope_id
+            if predecessor_id is not None:
+                self._places[request_id] = self._places.pop(predecessor_id, predecessor_id)
             pending = self._transitions.get(predecessor_id) if predecessor_id is not None else None
             if pending is not None and pending.successor is None:
                 # The superseded version never started: this successor takes
@@ -407,6 +415,14 @@ class RetireCoordinator:
             if transition.hold_id is not None:
                 self._release_hold(transition)
 
+    def admission_place(self, request_id: int) -> Optional[int]:
+        """The arrival that orders a successor's admission, or None for any other request.
+
+        Requests are admitted in arrival (request id) order; a successor is
+        admitted as if it had arrived with the first version it replaces.
+        """
+        return self._places.get(request_id)
+
     def _certify(self, committed: Sequence, prompt: Sequence[int]) -> int:
         """Whole blocks of the common prefix, short of the prompt's last token.
 
@@ -476,6 +492,7 @@ class RetireCoordinator:
         self._superseded.discard(request_id)
         scope_id = self._versions.pop(request_id, None)
         self._namespaces.pop(request_id, None)
+        self._places.pop(request_id, None)
         scope = self._scopes.get(scope_id) if scope_id is not None else None
         if scope is not None and scope.owner_id == request_id:
             scope.owner_id = None

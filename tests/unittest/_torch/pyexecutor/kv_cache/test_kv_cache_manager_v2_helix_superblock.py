@@ -650,10 +650,13 @@ def test_scheduler_allocation_failure_suspends_under_agg_helix_with_host_tier() 
     assert ladder_calls == ["evict", "recompute_pause", "self_suspend"]
 
 
-def _host_tier_preempt_scheduler(preempted: list) -> SimpleNamespace:
-    """Agg helix scheduler with a host tier, where every request holds pages."""
+def _host_tier_preempt_scheduler(
+    preempted: list, has_cp_helix: bool = True, blocked_context_preemption: bool = False
+) -> SimpleNamespace:
+    """Agg scheduler with a host tier, where every request holds pages."""
     sched = SimpleNamespace(
-        has_cp_helix=True,
+        has_cp_helix=has_cp_helix,
+        _blocked_context_preemption=blocked_context_preemption,
         enable_recompute_pause=True,
         kv_cache_manager=SimpleNamespace(
             has_cache_tier_below_gpu=True,
@@ -705,12 +708,16 @@ def test_context_preempt_waits_for_decode_under_agg_helix_with_host_tier() -> No
     assert preempted == []
 
 
-def test_context_preempt_falls_back_under_agg_helix_with_host_tier() -> None:
+@pytest.mark.parametrize("has_cp_helix, blocked_context_preemption", [(True, False), (False, True)])
+def test_context_preempt_falls_back_under_agg_helix_with_host_tier(
+    has_cp_helix: bool, blocked_context_preemption: bool
+) -> None:
     """With a host tier but every running request mid-prefill, no decode
     request is left for the generation path to suspend, so the blocked context
-    request recompute-pauses the newest request behind it."""
+    request recompute-pauses the newest request behind it. Helix always does;
+    elsewhere enable_blocked_context_preemption opts in."""
     preempted = []
-    sched = _host_tier_preempt_scheduler(preempted)
+    sched = _host_tier_preempt_scheduler(preempted, has_cp_helix, blocked_context_preemption)
     requests_list = [
         _preempt_req(1, in_generation=False),
         _preempt_req(2, in_generation=False),
@@ -718,6 +725,15 @@ def test_context_preempt_falls_back_under_agg_helix_with_host_tier() -> None:
     ]
     assert _try_preempt_for_pages(sched, requests_list)
     assert [r.py_request_id for r in preempted] == [3]
+
+
+def test_context_preempt_waits_with_host_tier_unless_enabled() -> None:
+    """Outside helix, a blocked context request does not preempt by default."""
+    preempted = []
+    sched = _host_tier_preempt_scheduler(preempted, has_cp_helix=False)
+    requests_list = [_preempt_req(1, in_generation=False), _preempt_req(2, in_generation=False)]
+    assert not _try_preempt_for_pages(sched, requests_list)
+    assert preempted == []
 
 
 def _context_resize_mgr(is_disagg: bool, resizes: list) -> SimpleNamespace:

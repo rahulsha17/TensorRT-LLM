@@ -156,6 +156,28 @@ def test_revision_cancels_and_retains_predecessor(coordinator, kv):
     assert coordinator.stats.revisions == 1
 
 
+def test_successors_are_admitted_at_their_first_versions_place(coordinator, kv):
+    start(coordinator, make_request(1, PROMPT))
+    assert coordinator.admission_place(1) is None
+
+    coordinator.observe_queued([(2, RetireParams(scope_id="s", epoch=1))])
+    assert coordinator.admission_place(2) == 1
+    # Superseding the queued successor, then the running one, keeps the place.
+    coordinator.observe_queued([(3, RetireParams(scope_id="s", epoch=2))])
+    assert coordinator.admission_place(3) == 1
+    coordinator.poll(live_ids={3}, unsynchronized_ids=set())
+    coordinator.on_activated(make_request(3, PROMPT, epoch=2))
+    coordinator.observe_queued([(4, RetireParams(scope_id="s", epoch=3))])
+    assert coordinator.admission_place(4) == 1
+
+    # Forgotten once the version leaves; a revision of a finished version
+    # arrives anew.
+    coordinator.poll(live_ids=set(), unsynchronized_ids=set())
+    assert coordinator.admission_place(4) is None
+    coordinator.observe_queued([(5, RetireParams(scope_id="s", epoch=4))])
+    assert coordinator.admission_place(5) is None
+
+
 def test_successor_waits_until_predecessor_is_freed_and_synchronized(coordinator, kv):
     start(coordinator, make_request(1, PROMPT))
     kv.kv_cache_map[1] = object()

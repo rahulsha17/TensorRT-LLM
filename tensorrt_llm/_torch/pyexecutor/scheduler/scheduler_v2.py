@@ -200,6 +200,9 @@ class KVCacheV2Scheduler(RequestScheduler):
     _num_gen_init_transfer_budget_holds = 0
     _num_ctx_decoder_hold_passes = 0
     _num_ctx_decoder_held_requests = 0
+    # Whether a blocked context request may recompute-pause a newer started request
+    # beyond helix, which always may; see enable_blocked_context_preemption.
+    _blocked_context_preemption = False
 
     def __init__(
         self,
@@ -586,6 +589,15 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._num_ctx_decoder_hold_passes = 0
         self._num_ctx_decoder_held_requests = 0
         return counters
+
+    def enable_blocked_context_preemption(self) -> None:
+        """Let a blocked context request recompute-pause newer started requests.
+
+        Helix always may. Elsewhere, with a cache tier below GPU, partial
+        prefills that each hold GPU pages and each need more can otherwise stall
+        the pool once no decode is left whose suspension would free pages.
+        """
+        self._blocked_context_preemption = True
 
     def set_retiring_gen_receives_probe(self, probe: Callable[[], bool]) -> None:
         """Expose current rank-local receive ownership to the deadlock detector.
@@ -1843,12 +1855,16 @@ class KVCacheV2Scheduler(RequestScheduler):
     ) -> bool:
         """Free GPU pages for a suspended mid-prefill request that could not resume.
 
-        Under helix, bringing a suspended request's pages back can fail once
-        newer requests have taken the GPU pages, for example after its pages
-        moved to a tier below GPU. Like a failed resize, give up a newer
-        started request so the older one is not left waiting behind it.
+        Bringing a suspended request's pages back can fail once newer requests
+        have taken the GPU pages, for example after its pages moved to a tier
+        below GPU. Like a failed resize, give up a newer started request so the
+        older one is not left waiting behind it.
         """
-        return self.has_cp_helix and not req.is_first_context_chunk and preempt_for_pages(req)
+        return (
+            (self.has_cp_helix or self._blocked_context_preemption)
+            and not req.is_first_context_chunk
+            and preempt_for_pages(req)
+        )
 
     def _try_schedule_context_chunked(
         self,
@@ -2699,8 +2715,9 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         The fallback for a pool that suspension cannot drain; see
         `KVCacheManagerV2.preempt_request`. With a cache tier below GPU, this
-        waits while an active decode request holds GPU pages; under helix it
-        falls back to preemption once none does.
+        waits while an active decode request holds GPU pages; under helix, or
+        once `enable_blocked_context_preemption` is called, it falls back to
+        preemption once none does.
 
         The victim leaves on `recompute_paused`, the same channel the
         generation side uses, because a re-prefill needs more teardown than the
@@ -2715,10 +2732,10 @@ class KVCacheV2Scheduler(RequestScheduler):
             # Wait while an active generation request holds GPU pages: they
             # come back when it finishes, or if a failing generation request
             # suspends it; a blocked context request never triggers that
-            # suspend. Under helix, once no active generation request is left,
-            # every started request is mid-prefill or suspended, and none gives
-            # its pages back on its own, so fall through to recompute-pause.
-            if not self.has_cp_helix or any(
+            # suspend. Once no active generation request is left, every started
+            # request is mid-prefill or suspended, and none gives its pages back
+            # on its own, so fall through to recompute-pause where allowed.
+            if not (self.has_cp_helix or self._blocked_context_preemption) or any(
                 r.is_generation_in_progress_state
                 and self.kv_cache_manager.is_request_active(r.py_request_id)
                 for r in requests_list
@@ -2732,7 +2749,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Newest first, so the requests closest to completing keep their
         # pages and the pool drains instead of thrashing.
         stop = -1
-        if self.has_cp_helix:
+        if self.has_cp_helix or self._blocked_context_preemption:
             # Only requests behind the requester, as the generation ladder
             # does: an older victim would retake the pages on the next pass
             # and preempt the requester in turn.

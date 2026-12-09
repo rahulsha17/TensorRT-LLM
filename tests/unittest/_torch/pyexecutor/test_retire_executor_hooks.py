@@ -66,6 +66,15 @@ def test_coordinator_for_a_supported_executor(monkeypatch):
     assert isinstance(coordinator, RetireCoordinator)
 
 
+def test_coordinator_lets_blocked_context_preempt(monkeypatch):
+    monkeypatch.setenv(RETIRE_ENV_VAR, "1")
+    scheduler = Mock(spec=["enable_blocked_context_preemption"])
+
+    _supported_executor(scheduler=scheduler)._create_retire_coordinator()
+
+    scheduler.enable_blocked_context_preemption.assert_called_once_with()
+
+
 @pytest.mark.parametrize(
     "attrs, reason",
     [
@@ -201,6 +210,25 @@ def test_fencing_successor_stays_queued_and_others_are_admitted():
     assert placement == {}
     assert [item.id for item in queue] == [2]
     assert queue.admitted == [1, 3]
+
+
+def test_successor_takes_its_predecessors_place():
+    def req(request_id, place=None):
+        request = SimpleNamespace(py_request_id=request_id)
+        if place is not None:
+            request.py_retire_place = place
+        return request
+
+    # 6 is an earlier successor placed at 2; 7 was just activated at the end.
+    successor = req(7)
+    executor = make_partial_executor(
+        active_requests=[req(3), req(6, place=2), req(5), req(9), successor]
+    )
+
+    executor._retire_take_place(successor, 4)
+
+    assert [r.py_request_id for r in executor.active_requests] == [3, 6, 7, 5, 9]
+    assert successor.py_retire_place == 4
 
 
 @pytest.mark.parametrize("retire", [None, Mock(has_fencing=False)])

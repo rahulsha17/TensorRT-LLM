@@ -11469,6 +11469,9 @@ class PyExecutor:
         if retire is not None:
             for request in validated_requests:
                 retire.on_activated(request)
+                place = retire.admission_place(request.py_request_id)
+                if place is not None:
+                    self._retire_take_place(request, place)
         if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
             with disagg_diagnostics.suppress_diagnostic_errors():
                 for request in validated_requests:
@@ -12081,6 +12084,12 @@ class PyExecutor:
                 f"requires aggregated serving on one GPU with KV cache manager "
                 f"V2 and block reuse.")
         logger.info("Versioned execution (RETIRE) is enabled.")
+        scheduler = getattr(self, "scheduler", None)
+        if hasattr(scheduler, "enable_blocked_context_preemption"):
+            # A successor admitted at its predecessor's place must be able to
+            # take pages from newer partial prefills, or under a small cache
+            # they and it can pin the whole pool between them.
+            scheduler.enable_blocked_context_preemption()
         return RetireCoordinator(self.kv_cache_manager,
                                  hold_timeout_s=hold_timeout_from_env())
 
@@ -12131,6 +12140,21 @@ class PyExecutor:
                 self.previous_batch.scheduled_requests.all_requests())
         self._retire.poll(live_ids=live_ids,
                           unsynchronized_ids=unsynchronized_ids)
+
+    def _retire_take_place(self, request: LlmRequest, place: int) -> None:
+        """Move an activated successor to its predecessor's admission place.
+
+        The scheduler admits active requests in list order, which is arrival
+        order; the successor goes before the first request that arrived after
+        the version it replaces.
+        """
+        request.py_retire_place = place
+        self.active_requests.remove(request)
+        at = next(
+            (i for i, other in enumerate(self.active_requests)
+             if getattr(other, "py_retire_place", other.py_request_id) > place),
+            len(self.active_requests))
+        self.active_requests.insert(at, request)
 
     def _requeue_fencing_successors(
             self, waiting_queue: WaitingQueue,
