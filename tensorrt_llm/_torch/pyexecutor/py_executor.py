@@ -12128,59 +12128,18 @@ class PyExecutor:
         self._retire.flush_releases()
         if not self._retire.needs_poll:
             return
-        unsynchronized_ids = set()
-        if self.previous_batch is not None:
-            unsynchronized_ids.update(
-                request.py_request_id for request in
-                self.previous_batch.scheduled_requests.all_requests())
-        self._retire_terminate_idle_superseded(unsynchronized_ids)
         live_ids = {item.id for item in waiting_queue}
         live_ids.update(request.py_request_id
                         for request in self.active_requests)
         live_ids.update(request.py_request_id
                         for request in self._pending_response_terminations)
+        unsynchronized_ids = set()
+        if self.previous_batch is not None:
+            unsynchronized_ids.update(
+                request.py_request_id for request in
+                self.previous_batch.scheduled_requests.all_requests())
         self._retire.poll(live_ids=live_ids,
                           unsynchronized_ids=unsynchronized_ids)
-
-    def _retire_terminate_idle_superseded(self,
-                                          unsynchronized_ids: set[int]) -> None:
-        """Terminate superseded versions that no batch in flight includes.
-
-        The ordinary cancellation path finishes an active request only after
-        the next forward step, so a predecessor waiting for KV pages would
-        hold its successor's fence for a whole iteration with nothing to drain.
-        A version in the batch still in flight is left to that path.
-        """
-        superseded = self._retire.superseded_ids
-        if not superseded:
-            return
-        cancelled = set(self.canceled_req_ids)
-        idle = [
-            request for request in self.active_requests
-            if request.py_request_id in superseded and request.py_request_id
-            not in unsynchronized_ids and request.py_request_id in cancelled
-            and not self._is_preemption_pending(request)
-        ]
-        if not idle:
-            return
-        idle_ids = {request.py_request_id for request in idle}
-        self.active_requests[:] = [
-            request for request in self.active_requests
-            if request.py_request_id not in idle_ids
-        ]
-        self.canceled_req_ids[:] = [
-            request_id for request_id in self.canceled_req_ids
-            if request_id not in idle_ids
-        ]
-        for request in idle:
-            request.finish_by_reason(FinishReason.CANCELLED)
-            request.decoding_iter = request.py_decoding_iter
-            response = prepare_response(request, publish_metadata=True)
-            if response is not None:
-                self._pending_transfer_responses.append(
-                    (request.py_request_id, response))
-            self._pending_response_terminations.append(request)
-        self._flush_pending_transfer_responses()
 
     def _retire_take_place(self, request: LlmRequest, place: int) -> None:
         """Move an activated successor to its predecessor's admission place.
