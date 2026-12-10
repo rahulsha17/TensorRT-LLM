@@ -155,7 +155,7 @@ def test_advance_ignores_unversioned_items():
 
 
 def test_poll_reports_live_and_unsynchronized_requests():
-    retire = Mock(needs_poll=True)
+    retire = Mock(needs_poll=True, superseded_ids=set())
     previous = SimpleNamespace(
         scheduled_requests=SimpleNamespace(all_requests=lambda: [Mock(py_request_id=4)])
     )
@@ -170,6 +170,35 @@ def test_poll_reports_live_and_unsynchronized_requests():
     executor._retire_poll(executor.waiting_queue)
 
     retire.poll.assert_called_once_with(live_ids={1, 2, 3}, unsynchronized_ids={4})
+
+
+def test_poll_terminates_superseded_versions_with_nothing_in_flight():
+    retire = Mock(needs_poll=True, superseded_ids={5, 6})
+    idle, in_flight, other = (Mock(py_request_id=i) for i in (5, 6, 7))
+    previous = SimpleNamespace(scheduled_requests=SimpleNamespace(all_requests=lambda: [in_flight]))
+    executor = make_partial_executor(
+        _retire=retire,
+        active_requests=[idle, in_flight, other],
+        canceled_req_ids=[5, 6],
+        previous_batch=previous,
+        _pending_transfer_responses=[],
+        _pending_response_terminations=[],
+    )
+    executor._is_preemption_pending = Mock(return_value=False)
+    executor._flush_pending_transfer_responses = Mock()
+
+    with patch("tensorrt_llm._torch.pyexecutor.py_executor.prepare_response", return_value="final"):
+        executor._retire_poll(executor.waiting_queue)
+
+    # The idle version finishes now; the one in flight keeps the ordinary path.
+    idle.finish_by_reason.assert_called_once()
+    in_flight.finish_by_reason.assert_not_called()
+    assert executor.active_requests == [in_flight, other]
+    assert executor.canceled_req_ids == [6]
+    assert executor._pending_transfer_responses == [(5, "final")]
+    assert executor._pending_response_terminations == [idle]
+    executor._flush_pending_transfer_responses.assert_called_once_with()
+    retire.poll.assert_called_once_with(live_ids={5, 6, 7}, unsynchronized_ids={6})
 
 
 def test_poll_is_skipped_with_nothing_to_advance():

@@ -25,6 +25,8 @@ FENCE
     The successor stays in the waiting queue until the predecessor has been
     terminated through ``_terminate_request`` and is in no batch whose sampling
     the executor has not yet synchronized. Only then may the successor run.
+    A superseded version that no batch in flight includes is terminated as
+    soon as the revision is seen, so its successor's fence opens at once.
     A successor takes its predecessor's place in admission order, so a
     revision is admitted ahead of work that arrived after the version it
     replaces, as that version would have been.
