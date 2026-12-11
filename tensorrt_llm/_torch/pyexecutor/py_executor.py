@@ -346,6 +346,8 @@ def _dspark_exact_secondary_padding_ready(
 # a request's KV blocks, but finite: a lost transfer must not park a refit
 # forever.
 _CONTROL_DRAIN_TRANSFER_TIMEOUT_S = 30.0
+# Idle request-queue wait while RETIRE has a transition or version to advance.
+_RETIRE_IDLE_POLL = datetime.timedelta(milliseconds=50)
 
 
 class _ADPForwardIntent(IntEnum):
@@ -10379,6 +10381,14 @@ class PyExecutor:
             if poll_timeout is not None:
                 timeout = (poll_timeout if timeout is None else min(
                     timeout, poll_timeout))
+            # RETIRE advances only in _retire_poll, after this fetch: a fence,
+            # hold or stale version left by the last request to finish would
+            # otherwise wait for the next arrival, and a hold would outlive
+            # its deadline.
+            retire = getattr(self, "_retire", None)
+            if retire is not None and retire.needs_poll:
+                timeout = (_RETIRE_IDLE_POLL if timeout is None else min(
+                    timeout, _RETIRE_IDLE_POLL))
             if self.enable_iter_perf_stats:
                 timeout, idle_tick = self._plan_idle_heartbeat_wait(timeout)
         else:

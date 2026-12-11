@@ -321,6 +321,9 @@ def test_hold_is_released_when_successor_leaves_unadopted(coordinator, kv):
     assert kv.released == [1]
     assert coordinator.stats.abandoned_holds == 1
     assert not coordinator.has_pending
+    # One poll with nothing live settles everything: an idle executor stops
+    # polling after it.
+    assert not coordinator.needs_poll
 
 
 def test_hold_deadline_cannot_be_extended(coordinator, kv, clock):

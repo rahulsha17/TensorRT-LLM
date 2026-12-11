@@ -27,6 +27,8 @@ import datetime
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
+import pytest
+
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
     CONTROL_REQUEST_ID,
     RequestQueueItem,
@@ -184,6 +186,24 @@ def test_idle_with_tracked_context_transfer_polls_instead_of_blocking():
         datetime.timedelta(milliseconds=5000), wait_for_batch=True
     )
     assert stub.request_broadcaster.broadcast.call_args.kwargs["prefer_cpu"] is True
+
+
+@pytest.mark.parametrize(
+    "needs_poll, expected", [(True, datetime.timedelta(milliseconds=50)), (False, None)]
+)
+def test_idle_wait_is_bounded_while_retire_needs_a_poll(needs_poll, expected):
+    # RETIRE advances only after the fetch: a transition left by the last
+    # request must not wait for the next arrival.
+    stub = _make_stub_executor()
+    stub._retire = SimpleNamespace(needs_poll=needs_poll)
+    stub._retire_advance = Mock()
+    waiting_queue = FCFSWaitingQueue()
+
+    _fetch(stub, waiting_queue, total_num_active_requests=0, new_requests_hint=None)
+
+    stub.executor_request_queue.get_from_request_queue.assert_called_once_with(
+        expected, wait_for_batch=True
+    )
 
 
 def test_idle_transfer_poll_is_tp_wide_under_attention_dp():
